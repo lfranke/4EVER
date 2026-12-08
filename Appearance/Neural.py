@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/Neural.py"""
+"""FEVER/Appearance/Neural.py"""
 
 from typing import Callable
 
@@ -6,9 +6,9 @@ import torch
 
 import Framework
 from Logging import Logger
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
-from Methods.FEVER4D.Appearance.utils import frequency_encode, compute_sh_degrees
-from Methods.FEVER4D.FEVER4DCudaBackend import initialize_residual_mlp
+from Methods.FEVER.Appearance.Base import AppearanceModel
+from Methods.FEVER.Appearance.utils import frequency_encode, compute_sh_degrees
+from Methods.FEVER.FEVERCudaBackend import initialize_residual_mlp
 from Optim.lr_utils import LRDecayPolicy
 import Thirdparty.TinyCudaNN as tcnn
 
@@ -23,8 +23,6 @@ class Neural(AppearanceModel):
             raise Framework.ModelError(f'APPEARANCE.NEURAL.SH_DEGREES must be a strictly ascending list of SH degrees in [0, 6], got {sh_degrees}')
         if self.appearance_config.NEURAL.BASE_INPUT and self.appearance_config.NEURAL.FEATURE_DIM <= 3:
             raise Framework.ModelError(f'APPEARANCE.NEURAL.BASE_INPUT requires FEATURE_DIM > 3 (3 of the {self.appearance_config.NEURAL.FEATURE_DIM} inputs are the base values)')
-        if self.appearance_config.NEURAL.TIME_INPUT and 0 not in sh_degrees:
-            raise Framework.ModelError('APPEARANCE.NEURAL.TIME_INPUT replaces the degree-0 SH input, so SH_DEGREES must include 0')
         self.n_feature_dims = self.appearance_config.NEURAL.FEATURE_DIM
         if self.appearance_config.NEURAL.BASE_INPUT:
             self.n_feature_dims -= 3
@@ -63,7 +61,6 @@ class Neural(AppearanceModel):
             self.residual_mlp.encoding_config,
             self.residual_mlp.network_config,
             self.appearance_config.NEURAL.BASE_INPUT,
-            self.appearance_config.NEURAL.TIME_INPUT,
             self.appearance_config.NEURAL.FEATURE_N_FREQUENCIES,
             self.appearance_config.NEURAL.SH_DEGREES,
         )
@@ -102,11 +99,9 @@ class Neural(AppearanceModel):
         """Returns the raw appearance parameters consumed by the fused rasterizer kernels."""
         return {'base_colors': self._base_colors, 'residual_params': self._residual_params, 'mlp_weights': self.residual_mlp.params}
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
         """Evaluates the residual mlp via tcnn's python bindings for all or the indexed primitives (N, 3)."""
         sh_values = compute_sh_degrees(directions, self.active_degree, self.appearance_config.NEURAL.SH_DEGREES)
-        if self.appearance_config.NEURAL.TIME_INPUT:
-            sh_values[:, 0] = 2.0 * timestamp - 1.0
         features = self._residual_params if indices is None else self._residual_params[indices]
         if self.appearance_config.NEURAL.BASE_INPUT:
             features = torch.cat([features, self._base_colors if indices is None else self._base_colors[indices]], dim=-1)

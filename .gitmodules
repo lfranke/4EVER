@@ -1,3 +1,3 @@
-[submodule "FEVER4DCudaBackend/tiny-cuda-nn"]
-	path = FEVER4DCudaBackend/tiny-cuda-nn
+[submodule "FEVERCudaBackend/tiny-cuda-nn"]
+	path = FEVERCudaBackend/tiny-cuda-nn
 	url = ../../NVlabs/tiny-cuda-nn

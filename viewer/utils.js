@@ -133,15 +133,12 @@ export function chooseModel(sections, manifest) {
 // ============================================================================
 // .4ever loading
 //
-// A 20-byte prefix names the file: the magic, the format version, the primitive
-// (0 = Gaussian, 1 = ellipsoid), and whether the scene is dynamic (static files
-// belong to the 3D viewer). The header that follows is the same for both
-// primitives.
+// A 20-byte prefix (magic, version, primitive, temporal) precedes the header;
+// this viewer loads the static scenes (temporal 0) of both primitives, 3D
+// Gaussians (0) and ellipsoids (1), and refuses the dynamic ones (temporal 1),
+// which belong to the 4D viewer.
 // The file holds the exact texture payloads: splatData (RGBA32UI: base rgb8 +
 // opacity a8, position fp16, quaternion 24b, log-scales 3x8b)
-// (the spatial part of the 4D primitive with the left isoclinic quaternion), motionData (RG32UI:
-// right isoclinic quaternion 24b + temporal log-scale 8b, range-coded 16-bit
-// temporal mean)
 // plus the per-primitive residual parameters of one appearance model (header
 // flags bits 3-4 + bit 6):
 //   Neural (0): fp16 textures (8 values per RGBA32UI texel) and the MLP weights
@@ -167,8 +164,10 @@ export function chooseModel(sections, manifest) {
 // ============================================================================
 
 const MAGIC = "4EVER\0\0\0";
-// header primitive codes
+// prefix primitive codes; the names are also the render shader directories
 const PRIMITIVES = ["gaussian", "ellipsoid"];
+// highest render mode per primitive
+const MAX_RENDER_MODE = { gaussian: 3, ellipsoid: 4 };
 const SH_C0 = 0.28209479177387814;
 // header flags bits 3-4 + bit 6 (high bit); Neural = 0, the others follow in
 // backend enum order
@@ -230,9 +229,9 @@ export function loadModel(buffer) {
     const primitiveCode = u32();
     const temporal = u32();
     if (version !== 1) throw new Error(`unsupported .4ever version ${version}`);
-    if (temporal !== 1)
-        throw new Error("This .4ever file holds a static (3D) scene: open it in the 3D viewer "
-            + "of FasterHTGS or FEVER.");
+    if (temporal !== 0)
+        throw new Error("This .4ever file holds a dynamic (4D) scene: open it in the 4D viewer "
+            + "of FasterHTGS4D or FEVER4D.");
     const primitive = PRIMITIVES[primitiveCode];
     if (!primitive) throw new Error(`unknown primitive ${primitiveCode}`);
 
@@ -252,9 +251,9 @@ export function loadModel(buffer) {
     const nNeurons = u32();
     const nHiddenLayers = u32();
     const flags = u32();
-    // Gaussian: 0 global sort | 1 hybrid transparency | 2 hybrid transparency w/ global sort for the tail |
-    // 3 like 2 w/ the tail sorted per tile
-    // ellipsoid: 0 global sort | 1 hybrid transparency | 2 hybrid transparency w/ overlap |
+    // Gaussians: 0 global sort | 1 hybrid transparency | 2 hybrid transparency w/ global
+    // sort for the tail | 3 like 2 w/ the tail sorted per tile
+    // ellipsoids: 0 global sort | 1 hybrid transparency | 2 hybrid transparency w/ overlap |
     // 3 like 2 w/ global sort for the tail | 4 like 3 w/ the tail sorted per tile
     const renderMode = u32();
     const aaFilter = (flags & 1) !== 0; // bit 0 = anti-aliasing filter
@@ -269,18 +268,12 @@ export function loadModel(buffer) {
     const shScales = appearance === "sh" ? [f32(), f32(), f32()] : null;
     const near = f32();
     const far = f32();
-    // temporal mean = code16 * scale + offset (normalized time); time range in
-    // seconds and the capture frame rate
-    const temporalRange = [f32(), f32()];
-    const timeRange = [f32(), f32()];
-    const fps = f32();
     const camCenter = [f32(), f32(), f32()];
     const camUp = [f32(), f32(), f32()];
     const camDistance = f32();
 
     // baked test-set viewpoints: c2w rows (3x4, COLMAP right/down/forward) +
     // native intrinsics
-    // + normalized timestamp
     const nTestCameras = u32();
     const testCameras = [];
     for (let i = 0; i < nTestCameras; i++) {
@@ -290,22 +283,20 @@ export function loadModel(buffer) {
             c2w,
             fx: f32(), fy: f32(), cx: f32(), cy: f32(),
             width: f32(), height: f32(),
-            timestamp: f32(),
         });
     }
-    // PPISP block (flags bit 7): the response curves of the median camera (novel
-    // views) and of the test views' camera, the default exposure + 8 color
-    // latents (the training frame with the median exposure), and the exposure +
-    // color latents per test view
+    // PPISP block (flags bit 7): camera 0's response curve, the default exposure +
+    // 8 color latents (the training frame with the median exposure), and the
+    // controller's prediction per test view
     let ppisp = null;
     if (flags & 128) {
         const read = (n) => { const a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = f32(); return a; };
-        ppisp = { crf: read(18), testCrf: read(18), defaults: read(9), views: read(9 * nTestCameras) };
+        ppisp = { crf: read(18), defaults: read(9), views: read(9 * nTestCameras) };
     }
     const nWeightTexels = u32();
 
     if (textureWidth !== 2048) throw new Error(`texWidth must be 2048 (the shaders hardcode it), got ${textureWidth}`);
-    if (renderMode > (primitive === "gaussian" ? 3 : 4)) throw new Error(`unknown render mode ${renderMode}`);
+    if (renderMode > MAX_RENDER_MODE[primitive]) throw new Error(`unknown render mode ${renderMode}`);
     if (shDegreeMask & ~0b1111110) throw new Error("shDegreeMask has bits outside degrees 1-6");
     if (colorActivation > 5) throw new Error(`unknown colorActivation code ${colorActivation}`);
     if (residualActivation > 2) throw new Error(`unknown residualActivation code ${residualActivation}`);
@@ -371,14 +362,13 @@ export function loadModel(buffer) {
     const texels = textureWidth * textureHeight;
     const weightData = take(Uint16Array, nWeightTexels * 4); // raw fp16 bits (RGBA16F upload)
     const splatData = take(Uint32Array, texels * 4);
-    const motionData = take(Uint32Array, texels * 2);
     // per-splat residual parameters (see the format comment above)
     const paramTexData = paramComponents.map((components) =>
         ({ data: take(Uint32Array, texels * components), components }));
     if (o !== buffer.byteLength)
         console.warn(`4ever: ${buffer.byteLength - o} trailing bytes ignored`);
 
-    // Unpack the fp16 spatial means (the appearance position) for the startup probe.
+    // Unpack the fp16 centers for the CPU depth sorter and the startup probe.
     const centers = new Float32Array(numSplats * 3);
     for (let i = 0; i < numSplats; i++) {
         const w1 = splatData[i * 4 + 1], w2 = splatData[i * 4 + 2];
@@ -395,11 +385,9 @@ export function loadModel(buffer) {
         nSites, nLobes, shScales,
         baseScale, baseOffset,
         near, far,
-        temporalRange, timeRange, fps,
         camCenter, camUp, camDistance,
         testCameras, ppisp,
         weightData, nWeightTexels, splatData, paramTexData, centers,
-        motionData,
         fileBytes: buffer.byteLength,
     };
 }
@@ -452,9 +440,10 @@ export function ppispHomography(latents) {
 }
 
 // ============================================================================
-// Capture pass configuration
+// Capture pass setup
 // ============================================================================
 
+// input width of the TRAINED mlp (differs from model.l0In in the baked layout)
 // #define block for the capture shader. For the Neural chunk the degree
 // offsets index the layer-0 input array: from 0 in the baked layout, after the
 // features and SH_C0 in the full layout.

@@ -34,9 +34,3 @@ vec4 decodeQuatOctXy88R8(uint packed) {
     float halfTheta = theta * 0.5;
     return vec4(axis * sin(halfTheta), cos(halfTheta));
 }
-
-// motionData (RG32UI): word0 = right isoclinic quaternion (24-bit code) |
-// temporal log-scale code << 24, word1 = range-coded 16-bit temporal mean
-vec4 decodeRightQuat(uvec2 m) { return decodeQuatOctXy88R8(m.x & 0xFFFFFFu); }
-float decodeTemporalScale(uvec2 m) { return decodeScale(m.x >> 24u); }
-float decodeTemporalMean(uvec2 m, vec2 range) { return float(m.y & 0xFFFFu) * range.x + range.y; }

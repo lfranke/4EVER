@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/NASGabor.py"""
+"""FEVER/Appearance/NASGabor.py"""
 
 import math
 from typing import Callable
@@ -6,7 +6,7 @@ from typing import Callable
 import torch
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
+from Methods.FEVER.Appearance.Base import AppearanceModel
 from Optim.knn_utils import compute_knn_distances
 
 
@@ -41,7 +41,7 @@ class NASGabor(AppearanceModel):
             'residual_params': self._cosine_decay_policy(optimizer_config, optimizer_config.LEARNING_RATE_RESIDUAL_PARAMS),
         }
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
         """Evaluates the active NASGabor lobes for all or the indexed primitives (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         # right-handed lobe frame; only x and z are needed to evaluate a lobe

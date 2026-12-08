@@ -35,61 +35,52 @@ All four share the same pipeline (rasterizer, hybrid transparency, appearance mo
 Requirements: an NVIDIA GPU, Linux (preferred) or Windows, a recent CUDA SDK ([CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive) recommended) with a compatible C++ compiler, and [Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/install).
 
 1. Set up the [NeRFICG framework](https://github.com/nerficg-project/nerficg) and its Conda environment as described in its README.
-2. Clone this branch, including the tiny-cuda-nn submodule, into `src/Methods/FEVER4D`:
+2. Clone this branch, including the tiny-cuda-nn submodule, into `src/Methods/FEVER`:
    ```shell
-   git clone --recursive https://github.com/nerficg-project/4EVER.git src/Methods/FEVER4D
+   git clone --recursive -b FEVER https://github.com/nerficg-project/4EVER.git src/Methods/FEVER
    ```
 3. Install the method's dependencies and CUDA extension:
    ```shell
-   python ./scripts/install.py -m FEVER4D
+   python ./scripts/install.py -m FEVER
    ```
 
 
 ## Data
 
-`preprocessing/` contains one script per dataset (N3DV, SelfCap, Google Immersive) that reproduces the data exactly as we used it.
-See [preprocessing/README.md](preprocessing/README.md).
-
+Our experiments use the scenes of [Mip-NeRF 360](https://jonbarron.info/mipnerf360/), expected in `dataset/mipnerf360/<scene>`.
+All other datasets supported by NeRFICG (see `src/Datasets/`) work as well, e.g., `Colmap` for your own captures.
 
 ## Usage
 
 The method works with all NeRFICG scripts (`train.py`, `sequential_train.py`, `benchmark.py`, `inference.py`, `gui.py`, ...).
-For example, to train on one N3DV scene:
+For example, to train on the garden scene of Mip-NeRF 360:
 ```shell
-python scripts/train.py -c src/Methods/FEVER4D/fever4d_htoverlaptile.yaml
+python scripts/train.py -c src/Methods/FEVER/fever_htoverlaptile.yaml
 ```
 
-The `fever4d_*.yaml` configs differ in the render mode (`RENDERER.RENDER_MODE`); the last two also enable our core regularization:
+The `fever_*.yaml` configs differ in the render mode (`RENDERER.RENDER_MODE`); the last two also enable our core regularization:
 
-| Config                    | Render mode | Description                                        |
-|---------------------------|-------------|----------------------------------------------------|
-| `fever4d_global`          | 0           | global sort, no overlapping primitives             |
-| `fever4d_ht`              | 1           | hybrid transparency, no overlapping primitives     |
-| `fever4d_htoverlap`       | 2           | hybrid transparency with overlapping primitives    |
-| `fever4d_htoverlapglobal` | 3           | as 2, with the tail sorted globally (not in paper) |
-| `fever4d_htoverlaptile`   | 4           | as 2, with the tail sorted per tile (__4EVER__)    |
+| Config                  | Render mode | Description                                        |
+|-------------------------|-------------|----------------------------------------------------|
+| `fever_global`          | 0           | global sort, no overlapping primitives             |
+| `fever_ht`              | 1           | hybrid transparency, no overlapping primitives     |
+| `fever_htoverlap`       | 2           | hybrid transparency with overlapping primitives    |
+| `fever_htoverlapglobal` | 3           | as 2, with the tail sorted globally (not in paper) |
+| `fever_htoverlaptile`   | 4           | as 2, with the tail sorted per tile (__4EVER__)    |
 
 __Paper configs:__ `paper_configs/<experiment>/<scene>.yaml` contains the config of every run in the paper.
-Train all scenes of an experiment with `python scripts/sequential_train.py -d src/Methods/FEVER4D/paper_configs/<experiment>`.
+Train all scenes of an experiment with `python scripts/sequential_train.py -d src/Methods/FEVER/paper_configs/<experiment>`.
 
-| Experiment                     | Paper                                                                 |
-|--------------------------------|-----------------------------------------------------------------------|
-| `n3dv/epanechnikov_ours`       | Table 1 (N3DV) and Table 2: 4EVER                                     |
-| `selfcap/epanechnikov_ours`    | Table 1 (SelfCap)                                                     |
-| `n3dv/<falloff>_<mode>`        | Table 2: density falloff (`constant`, `epanechnikov`) and render mode |
-| `n3dv_ablation/epanechnikov_*` | Table 3: initialization and densification                             |
-| `n3dv_supplemental/*`          | supplemental material: core regularization and anti-aliasing          |
-| `supplemental_video/*`         | supplemental video and viewer demo                                    |
+| Experiment                        | Paper                                                                                   |
+|-----------------------------------|-----------------------------------------------------------------------------------------|
+| `mipnerf360/<falloff>_<mode>`     | Table 2 (3D): density falloff (`constant`, `epanechnikov`) and render mode              |
 
-The `FasterHTGS4D` branch has the matching 4D Gaussian configs.
-For the core sizes K=32 and K=64 of the supplemental material, change `n_core_fragments` in `FEVER4DCudaBackend/FEVER4DCudaBackend/rasterization/include/rasterization_config.h` and reinstall the extension.
+The `FasterHTGS` branch has the matching 3D Gaussian configs.
 
-After training, PPISP is fitted to the held-out test camera with the scene frozen (`TRAINING.FIT_UNSEEN_CAMERA_PPISP`), so the test metrics do not depend on that camera's exposure and color response.
-
-`RENDERER.RENDER_EXTRAS` adds the core/tail split, depth, speed, optical flow, and the confidence map to the inference outputs, which we used for visualizations and to compute the core share (the opacity resolved by the core).
+`RENDERER.RENDER_EXTRAS` adds the core/tail split, depth, and the confidence map to the inference outputs, which we used for visualizations and to compute the core share (the opacity resolved by the core).
 
 __Additional features__ (not used in the paper):
-- Five more appearance models (`MODEL.APPEARANCE.TYPE`: `SV`, `NASG`, `NASGabor`, `Neural`, `SB`) from our [appearance framework for Faster-GS](https://github.com/nerficg-project/efficient-gaussian-appearance), fused into the rasterizer (`Neural` optionally with time as an input).
+- Five more appearance models (`MODEL.APPEARANCE.TYPE`: `SV`, `NASG`, `NASGabor`, `Neural`, `SB`) from our [appearance framework for Faster-GS](https://github.com/nerficg-project/efficient-gaussian-appearance), fused into the rasterizer.
 - Non-black backgrounds: an environment map (`MODEL.USE_ENVMAP`) or random background colors during training (`TRAINING.USE_RANDOM_BACKGROUND_COLOR`). Confidence-aware densification treats the background as black when scoring primitives for relocation, so its scores are approximate with either option.
 
 __Viewer:__ `viewer/` contains the WebGL viewer for desktop and mobile devices.

@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/utils.py"""
+"""FEVER/Appearance/utils.py"""
 
 import math
 

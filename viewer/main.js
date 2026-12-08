@@ -5,21 +5,24 @@ import {
     buildMlpLayers, referenceCaptureColor, halfToFloat,
     ppispHomography, unboundedRadiance,
 } from "./utils.js";
+import { createSplatSorter } from "./sorter.js";
 
-// Three.js viewer for .4ever exports of dynamic scenes made of 4D Gaussians or
-// 4D ellipsoids; the file's primitive picks the render and slice shaders
-// (shaders/gaussian/, shaders/ellipsoid/) once at load time. A slice pass
-// conditions every primitive on the current time (rerun only when the time
-// changes). The resulting 3D Gaussians are evaluated at their maximum along
-// each pixel ray, inside a silhouette quad that bounds their alpha-cutoff
-// ellipsoid; the resulting 3D ellipsoids (constant density or the
-// epanechnikov falloff) are intersected exactly with every pixel ray, inside
-// a silhouette quad that bounds each of them.
-// Every frame uses stochastic transparency with progressive accumulation, which
-// converges to exact per-pixel sorting (up to a small bias of the alpha-corrected
-// samples, see README).
-// Camera moves and time steps reproject the accumulation instead of restarting
-// it (temporal reuse, shaders/temporal.frag).
+// Three.js viewer for .4ever exports of static scenes. The file's primitive
+// selects the render shaders (shaders/gaussian/, shaders/ellipsoid/) and their
+// defines once when it loads; everything else is shared:
+// - 3D Gaussians, rendered with perspective-correct ray evaluation: every
+//   Gaussian is evaluated at its maximum along each pixel ray, inside a
+//   silhouette quad that bounds its alpha-cutoff ellipsoid.
+// - ellipsoids with constant density or the epanechnikov falloff: every pixel
+//   ray is intersected exactly with each ellipsoid, inside a silhouette quad that
+//   bounds it, and the segment's optical depth gives its alpha.
+// The file's render mode decides the transparency: models trained with a global
+// sort are composited back-to-front in CPU-sorted order, models trained with a
+// per-pixel order (hybrid transparency) use stochastic transparency with
+// progressive accumulation, which converges to exact per-pixel sorting (up to a
+// small bias of the alpha-corrected samples, see README).
+// Camera moves reproject the stochastic accumulation instead of restarting it
+// (temporal reuse, shaders/temporal.frag).
 // The per-primitive view-dependent color color_activation(base + residual(dir))
 // comes from one of six appearance models (SH, SV, NASG, NASGabor, Neural, SB),
 // evaluated in a capture pass that reruns only when the camera moves. The
@@ -42,6 +45,7 @@ const BENCH_RESOLUTIONS = {
 const benchSettings = {
     resolution: "720p",
     repeats: 10,         // timed renders per view
+    timeSorting: false,  // fold a forced re-sort into every timed render (sorted files)
 };
 
 // render mode names of the reference renderers (header field), per primitive
@@ -83,10 +87,6 @@ const state = {
     alphaCorrection: true, // stochastic transparency: alpha-corrected (needs float targets)
     maxSamples: 256,       // stochastic transparency: progressive accumulation stops here
     temporalReuse: true,   // stochastic transparency: reproject the accumulation on motion (needs float targets)
-    time: 0.0,             // seconds since the first frame
-    playing: true,         // the sequence plays from the start
-    speed: 1.0,            // playback rate
-    loop: true,            // wrap around at the end (else stop)
     // false: half native DPR on high-DPI, 16-bit alpha correction targets; true:
     // native DPR capped at 2, 32-bit targets where float blending allows
     highQuality: false,
@@ -110,8 +110,7 @@ function overlayContainer() {
         c = document.createElement("div");
         c.id = "overlays";
         // full-width click-transparent strip: children center and shrink to fit
-        // above the player bar
-        c.style.cssText = "position:absolute;bottom:64px;left:0;right:0;" +
+        c.style.cssText = "position:absolute;bottom:8px;left:0;right:0;" +
             "display:flex;flex-direction:column;align-items:center;gap:8px;" +
             "z-index:98;pointer-events:none;";
         document.body.append(c);
@@ -149,11 +148,9 @@ async function main() {
     const urlModel = params.get("model");
     let model;
     let sceneName;
-    let speed; // start playback rate of a gallery entry
     let librariesReady = null;
     while (true) {
         const source = urlModel ? { url: urlModel } : await chooseModel(sections, manifest);
-        speed = source.speed;
         document.getElementById("fatal")?.remove(); // the error of a previous pick
         librariesReady ??= loadRenderingLibraries(); // in parallel with the model download
         const label = source.name ?? source.url;
@@ -173,7 +170,7 @@ async function main() {
         } catch (err) {
             loading.hidden = true;
             if (urlModel) throw err; // no gallery to fall back to
-            showFatal(err.message); // e.g. a static scene, which belongs to the 3D viewer
+            showFatal(err.message); // e.g. a dynamic scene, which belongs to the 4D viewer
         }
     }
     loading.hidden = true;
@@ -196,35 +193,30 @@ async function main() {
     };
 
     const { numSplats, textureWidth, textureHeight } = model;
+    // global sort -> sorted alpha blending; per-pixel orders -> stochastic transparency
+    const stochastic = model.renderMode !== 0;
+    // the primitive decides the render shaders and their defines
     const gaussian = model.primitive === "gaussian";
-    // the time-conditioned primitives change every frame of playback, so every
-    // order (the global sort's by center depth included) is resolved by
-    // stochastic transparency
-    const stochastic = true;
-    // the Gaussians' hybrid transparency modes: the alpha-corrected passes keep
-    // the core and the tail apart (render.frag, resolve.frag)
-    const hybridCore = gaussian && stochastic && model.renderMode !== 0;
+    // Gaussian hybrid transparency modes: the alpha-corrected passes keep the core
+    // and the tail apart (render.frag, resolve.frag)
+    const hybridCore = gaussian && stochastic;
     const hybridDefine = hybridCore ? "#define HYBRID_CORE\n" : "";
-    const duration = Math.max(model.timeRange[1] - model.timeRange[0], 0);
-    const normalizedTime = () => (duration > 0 ? Math.min(Math.max(state.time / duration, 0), 1) : 0);
     // ?residual=0 / ?base=0 preset the capture toggles
     if (params.get("residual") === "0") state.renderResidual = false;
     if (params.get("base") === "0") state.renderBase = false;
     state.shading = !state.renderResidual ? "base" : (!state.renderBase ? "residual" : "full");
     const isNeural = model.appearance === "neural";
-    const bytesPerSplat = 24 + 4 * model.paramTexData.reduce((s, t) => s + t.components, 0);
+    const bytesPerSplat = 16 + 4 * model.paramTexData.reduce((s, t) => s + t.components, 0);
     const sceneInfo = {
         primitive: gaussian ? "Gaussian" : `ellipsoid (${model.epanechnikov ? "epanechnikov" : "constant"})`,
+        renderMode: `${model.renderMode} (${RENDER_MODE_NAMES[model.primitive][model.renderMode]})`,
+        transparency: hybridCore ? "stochastic (per-pixel core, order-independent tail)"
+            : stochastic ? "stochastic (per-pixel order)" : "sorted alpha blending",
         splats: numSplats.toLocaleString(),
         fileSize: `${(model.fileBytes / 1024 / 1024).toFixed(1)} MB (${bytesPerSplat} B/primitive)`,
-        renderMode: `${model.renderMode} (${RENDER_MODE_NAMES[model.primitive][model.renderMode]})`,
-        transparency: !stochastic ? "sorted alpha blending" : model.renderMode === 0 ? "stochastic (primitive order)"
-            : hybridCore ? "stochastic (per-pixel core, order-independent tail)" : "stochastic (per-pixel order)",
         antialiasing: model.aaFilter ? "on" : "off",
-        ppisp: model.ppisp ? `baked (${model.testCameras.length} views)` : "no",
-        duration: `${duration.toFixed(2)} s`,
-        fps: `${model.fps.toFixed(1)} Hz`,
         appearance: APPEARANCE_NAMES[model.appearance],
+        ppisp: model.ppisp ? `baked (${model.testCameras.length} views)` : "no",
         baseRange: `[${model.baseOffset.toFixed(2)}, `
             + `${(model.baseOffset + 255 * model.baseScale).toFixed(2)}]`,
         baseActivation: model.baseExp ? "exp" : "none",
@@ -247,7 +239,6 @@ async function main() {
     camera.up.copy(worldUp);
     const controls = new OrbitControls(camera, canvas);
     let cameraChanged = true;
-    let timeChanged = true;
 
     // Pose the camera on a baked test view: position and forward from the c2w
     // (columns right/down/forward), vertical fov from the intrinsics, orbit target
@@ -266,8 +257,6 @@ async function main() {
         controls.target.copy(camera.position).addScaledVector(forward, along);
         camera.up.copy(worldUp);
         camera.lookAt(controls.target);
-        state.time = cam.timestamp * duration;
-        timeChanged = true;
     }
 
     if (model.testCameras.length) {
@@ -281,10 +270,6 @@ async function main() {
         camera.lookAt(center);
         controls.target.copy(center);
     }
-    // ?time= (seconds) overrides the start time
-    if (params.has("time")) state.time = Math.min(Math.max(Number(params.get("time")) || 0, 0), duration);
-    // ?speed= or the gallery entry sets the start playback rate (e.g., 0.25 for fast motion)
-    state.speed = Number(params.get("speed")) || speed || state.speed;
 
     // --- capture-stage probe reference (CPU ground truth), computed before the textures drop the host payloads ---
     const PROBE_SPLATS = 64;
@@ -316,8 +301,6 @@ async function main() {
     };
     const splatTexture = makeIntTex(model.splatData);
     model.splatData = null;
-    const motionTexture = makeIntTex(model.motionData, 2);
-    model.motionData = null;
     // per-primitive residual parameter textures (fp16 streams, or the packed SH
     // coefficient levels — the loader reports each texture's u32 components)
     const paramTextures = model.paramTexData.map((t) => {
@@ -359,8 +342,6 @@ async function main() {
     const gl = renderer.getContext();
     const floatTargets = Boolean(gl.getExtension("EXT_color_buffer_float"));
     const halfFloatTargets = floatTargets || Boolean(gl.getExtension("EXT_color_buffer_half_float"));
-    if (!floatTargets)
-        throw new Error("This viewer needs float render targets (EXT_color_buffer_float) for the time slice.");
     const needsFloat = unboundedRadiance(model);
     if (needsFloat && !halfFloatTargets)
         console.warn("4ever: no half-float render targets — the PPISP pass runs on RGBA8, bright colors clip");
@@ -517,67 +498,24 @@ void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
     const splatDecodeGlsl = await fetchFile("./shaders/splat_decode.glsl");
 
-    // --- slice pass: the time-conditioned 3D primitives, one texel each (float MRT;
-    //     the Gaussians' view-dependent opacity dilation needs a fourth target) ---
-    const sliceRT = new THREE.WebGLRenderTarget(textureWidth, textureHeight, {
-        ...cacheOptions, type: THREE.FloatType, count: gaussian ? 4 : 3,
-    });
-    const sliceUniforms = {
-        splatData: { value: splatTexture },
-        motionData: { value: motionTexture },
-        uTemporalRange: { value: new THREE.Vector2(...model.temporalRange) },
-        uTime: { value: 0.0 },
-        uScaleModifier: { value: state.scaleModifier },
-    };
-    const sliceScene = fullscreenScene(new THREE.RawShaderMaterial({
-        glslVersion: THREE.GLSL3, uniforms: sliceUniforms, vertexShader: fsVert,
-        fragmentShader: (model.epanechnikov ? "#define EPANECHNIKOV\n" : "")
-            + (await fetchFile(`./shaders/${model.primitive}/slice.frag`)).replace("// @inject splat_decode", splatDecodeGlsl),
-        depthTest: false, depthWrite: false, blending: THREE.NoBlending,
-    }));
-    // temporal reuse: slice0 of the previous time, for the displacements of a time step
-    const prevSlice0RT = new THREE.WebGLRenderTarget(textureWidth, textureHeight, { ...cacheOptions, type: THREE.FloatType });
-    const copyScene = fullscreenScene(new THREE.RawShaderMaterial({
-        glslVersion: THREE.GLSL3, uniforms: { tSource: { value: sliceRT.textures[0] } }, vertexShader: fsVert,
-        fragmentShader: `precision highp float;
-uniform highp sampler2D tSource;
-out vec4 outColor;
-void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
-        depthTest: false, depthWrite: false, blending: THREE.NoBlending,
-    }));
-    const runSlice = (time = normalizedTime(), keepPrevious = false) => {
-        if (keepPrevious) {
-            renderer.setRenderTarget(prevSlice0RT);
-            renderer.render(copyScene, orthoCamera);
-        }
-        sliceUniforms.uTime.value = time;
-        renderer.setRenderTarget(sliceRT);
-        renderer.render(sliceScene, orthoCamera);
-    };
-
     // --- render pass: silhouette quads, sorted alpha blending or stochastic transparency ---
     const renderDefines = [
         stochastic ? "#define STOCHASTIC" : "#define SORTED",
-        // render mode: the global sort's primitive order, the Gaussians'
-        // core/tail split, or the ellipsoids' overlap
-        stochastic && model.renderMode === 0 ? "#define CENTER_ORDER" : "",
         hybridCore ? "#define HYBRID_CORE" : "",
         !gaussian && model.renderMode >= 2 ? "#define OVERLAP" : "",
         model.aaFilter ? "#define AA_FILTER" : "",
-        model.epanechnikov ? "#define EPANECHNIKOV" : "",
+        !gaussian && model.epanechnikov ? "#define EPANECHNIKOV" : "",
         "",
     ].join("\n");
-    const renderVert = renderDefines + await fetchFile(`./shaders/${model.primitive}/render.vert`);
+    const renderVert = renderDefines + (await fetchFile(`./shaders/${model.primitive}/render.vert`))
+        .replace("// @inject splat_decode", splatDecodeGlsl);
     const renderFragSrc = await fetchFile(`./shaders/${model.primitive}/render.frag`);
     const renderFrag = renderDefines + renderFragSrc;
 
     const uniforms = {
         colorCache: { value: colorRT.texture },
-        slice0: { value: sliceRT.textures[0] },
-        slice1: { value: sliceRT.textures[1] },
-        slice2: { value: sliceRT.textures[2] },
-        prevSlice0: { value: prevSlice0RT.texture },
-        uSliceMoved: { value: false },
+        splatData: { value: splatTexture },
+        uScaleModifier: { value: state.scaleModifier },
         viewMatrix: { value: new THREE.Matrix4() },
         projectionMatrix: { value: new THREE.Matrix4() },
         cameraPos: { value: new THREE.Vector3() },
@@ -585,19 +523,34 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         near: { value: model.near },
         far: { value: model.far },
         uMaxFocal: { value: 1.0 },
+        uMinAlpha: { value: Math.exp(-state.sigma * state.sigma / 2) }, // Gaussians only
         uDepthScale: { value: 1.0 / Math.log2(model.far / model.near) },
         uHalfDepths: { value: true },
         uSample: { value: 0 },
         tDepth0: { value: null },
         tDepth1: { value: null },
-        // Gaussians: the opacity dilation's fourth slice target and the alpha floor
-        ...(gaussian && {
-            slice3: { value: sliceRT.textures[3] },
-            uMinAlpha: { value: Math.exp(-state.sigma * state.sigma / 2) },
-        }),
     };
 
     const geometry = new THREE.PlaneGeometry(2, 2);
+    let sorter = null;
+    let onSortApplied = null; // one-shot hook used by the benchmark to await a sort
+    const _sortBackward = new THREE.Vector3();
+    if (!stochastic) {
+        // CPU depth sorter: instance i draws primitive splatIndex[i] (back-to-front)
+        const sortOrder = new Float32Array(numSplats);
+        for (let i = 0; i < numSplats; i++) sortOrder[i] = i;
+        const sortAttr = new THREE.InstancedBufferAttribute(sortOrder, 1);
+        sortAttr.setUsage(THREE.DynamicDrawUsage);
+        geometry.setAttribute("splatIndex", sortAttr);
+        sorter = createSplatSorter(model.centers, numSplats, (order, count, sortTime) => {
+            sortAttr.array.set(order);
+            sortAttr.needsUpdate = true;
+            mesh.count = count;
+            perf.sortTime = `${sortTime.toFixed(1)} ms`;
+            if (sortCtrl) sortCtrl.updateDisplay();
+            if (onSortApplied) { const fn = onSortApplied; onSortApplied = null; fn(); }
+        });
+    }
     model.centers = null;
 
     const material = new THREE.RawShaderMaterial({
@@ -636,8 +589,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         depthSamplesMaterial = variant("DEPTH_SAMPLES", { blendEquation: THREE.MinEquation });
         const additive = { blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor };
         accumulateMaterial = variant("ACCUMULATE", additive);
-        // temporal reuse: also adds the visibility-weighted displacements
-        accumulateTemporalMaterial = temporalCapable ? variant("ACCUMULATE", additive, temporalDefine) : null;
+        accumulateTemporalMaterial = accumulateMaterial;
     }
     const scene = new THREE.Scene();
     const mesh = new THREE.InstancedMesh(geometry, material, numSplats);
@@ -656,7 +608,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
                 return new THREE.WebGLRenderTarget(sw, sh, { ...opts, type, depthBuffer: true });
             const rt = new THREE.WebGLRenderTarget(sw, sh, { ...opts, type, depthBuffer: true, count: 2 });
             rt.textures[1].type = THREE.FloatType;
-            rt.textures[1].format = THREE.RGBAFormat; // view depth + world displacement
+            rt.textures[1].format = THREE.RedFormat; // view depth
             return rt;
         };
         // float multiple render targets with the given per-target formats
@@ -679,10 +631,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
             means: [0, 1].map(() => new THREE.WebGLRenderTarget(w, h, { ...opts, type: accumType, depthBuffer: false })),
             // alpha correction: the eight depth samples, the color sums + the optical depth
             depthSamples: alphaCorrectable ? floatMrt([THREE.RGBAFormat, THREE.RGBAFormat]) : null,
-            // (+ the visibility-weighted displacements with temporal reuse, half float)
-            sums: !alphaCorrectable ? null : temporal
-                ? floatMrt([...sumFormats, THREE.RGBAFormat], [...sumFormats.map(() => acType), THREE.HalfFloatType])
-                : floatMrt(sumFormats),
+            sums: alphaCorrectable ? floatMrt(sumFormats) : null,
             temporal,
             current: 0,
             count: 0,       // samples since the last restart or move (Max samples)
@@ -726,7 +675,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
     let resolveTemporalScene = null;
     let temporalScene = null;
     const resolveUniforms = {
-        tSumColor: { value: null }, tSumOptical: { value: null }, tSumMotion: { value: null }, tSumTail: { value: null },
+        tSumColor: { value: null }, tSumOptical: { value: null }, tSumTail: { value: null },
         tDepth0: uniforms.tDepth0, tDepth1: uniforms.tDepth1, far: uniforms.far,
     };
     const accumUniforms = { tMean: { value: null }, tSample: { value: null }, uWeight: { value: 1.0 } };
@@ -735,7 +684,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         tSample: { value: null },
         tMotion: { value: null },
         uReproject: { value: new THREE.Matrix4() },
-        uPrevViewProj: { value: new THREE.Matrix4() },
         uUnproject: { value: new THREE.Vector4() },
         uSize: { value: new THREE.Vector2() },
         uFactor: { value: 1.0 },
@@ -783,7 +731,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         resolveUniforms.tSumColor.value = t.sums.textures[0];
         resolveUniforms.tSumOptical.value = t.sums.textures[1];
         if (hybridCore) resolveUniforms.tSumTail.value = t.sums.textures[2];
-        resolveUniforms.tSumMotion.value = t.sums.textures[hybridCore ? 3 : 2] ?? null;
         renderer.setRenderTarget(t.sample);
         renderer.render(t.temporal ? resolveTemporalScene : resolveScene, orthoCamera);
     }
@@ -812,7 +759,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
                 u.tSample.value = t.sample.textures[0];
                 u.tMotion.value = t.sample.textures[1];
                 u.uReproject.value.multiplyMatrices(t.viewProj, camera.matrixWorld);
-                u.uPrevViewProj.value.copy(t.viewProj);
                 u.uUnproject.value.set(1 / p[0], 1 / p[5], p[8], p[9]);
                 u.uSize.value.set(...t.size);
                 u.uFactor.value = renderFactor;
@@ -835,8 +781,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
 
     // --- PPISP pass (files of PPISP-trained models): a fullscreen pass applies
     //     the baked PPISP with a pinned test view's exposure and color
-    //     correction and the test camera's response curve, else the defaults
-    //     and the median camera's response curve ---
+    //     correction, else the defaults ---
     let ppispPass = null;
     if (model.ppisp) {
         const vec3s = (arr, off) => Array.from({ length: 3 }, (_, i) => new THREE.Vector3(...arr.subarray(6 * i + off, 6 * i + off + 3)));
@@ -851,13 +796,10 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         ppispPass = {
             active: () => state.ppisp && state.renderBase, // no PPISP for the residual-only view, as in the reference
             update: () => {
-                const { views, defaults, crf, testCrf } = model.ppisp;
-                const testView = state.testView >= 0;
-                const params = testView ? views.subarray(9 * state.testView, 9 * state.testView + 9) : defaults;
+                const { views, defaults } = model.ppisp;
+                const params = state.testView >= 0 ? views.subarray(9 * state.testView, 9 * state.testView + 9) : defaults;
                 ppispUniforms.uExposure.value = 2 ** params[0];
                 ppispUniforms.uColorH.value.set(...ppispHomography(params.subarray(1)));
-                ppispUniforms.uCrfShape.value = vec3s(testView ? testCrf : crf, 0);
-                ppispUniforms.uCrfCurve.value = vec3s(testView ? testCrf : crf, 3);
             },
             uniforms: ppispUniforms,
             scene: fullscreenScene(new THREE.RawShaderMaterial({
@@ -927,125 +869,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         }
     });
 
-    // a pinned test view follows the time to the test view of the same camera
-    // with the nearest timestamp (keeps its PPISP parameters in sync)
-    const samePose = (a, b) => a.c2w.every((v, i) => v === b.c2w[i]);
-    function followTestView() {
-        if (state.testView < 0) return;
-        const current = model.testCameras[state.testView];
-        const t = normalizedTime();
-        let best = state.testView;
-        let bestDt = Math.abs(current.timestamp - t);
-        model.testCameras.forEach((cam, i) => {
-            const dt = Math.abs(cam.timestamp - t);
-            if (dt < bestDt && samePose(cam, current)) { best = i; bestDt = dt; }
-        });
-        if (best !== state.testView) {
-            state.testView = best;
-            if (testViewCtrl) testViewCtrl.updateDisplay();
-            if (ppispPass) ppispPass.update();
-        }
-    }
-
-    function setTime(t) {
-        state.time = Math.min(Math.max(t, 0), duration);
-        timeChanged = true;
-        followTestView();
-    }
-
-    // --- player bar: play/pause, frame steps, scrubber, time + frame readout,
-    //     playback rate, loop; keys: space, left/right (frame), home/end ---
-    function createPlayer() {
-        const fps = model.fps > 0 ? model.fps : 30;
-        const nFrames = Math.round(duration * fps) + 1;
-        const ICONS = {
-            play: "M8 5v14l11-7z",
-            pause: "M6 5h4v14H6zM14 5h4v14h-4z",
-            prev: "M6 6h2v12H6zm3.5 6L18 18V6z",
-            next: "M16 6h2v12h-2zM6 18l8.5-6L6 6z",
-            loop: "M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2z",
-        };
-        const icon = (name) => `<svg viewBox="0 0 24 24"><path d="${ICONS[name]}"/></svg>`;
-        const button = (cls, title, html, onClick) => {
-            const b = document.createElement("button");
-            b.type = "button";
-            b.className = `player-button ${cls}`;
-            b.title = title;
-            b.innerHTML = html;
-            b.addEventListener("click", () => { onClick(); b.blur(); sync(true); });
-            return b;
-        };
-        const bar = document.createElement("div");
-        bar.id = "player";
-        const togglePlay = () => {
-            if (!state.playing && state.time >= duration) setTime(0); // replay from the start
-            state.playing = !state.playing;
-            clock.getDelta(); // no jump from the paused interval
-        };
-        const stepFrame = (d) => {
-            state.playing = false;
-            setTime(Math.min(Math.max(Math.round(state.time * fps) + d, 0), nFrames - 1) / fps);
-        };
-        const play = button("", "Play / pause (space)", icon("play"), togglePlay);
-        const prev = button("player-step", "Previous frame (←)", icon("prev"), () => stepFrame(-1));
-        const next = button("player-step", "Next frame (→)", icon("next"), () => stepFrame(1));
-        const scrub = document.createElement("input");
-        scrub.id = "player-scrub";
-        scrub.type = "range";
-        scrub.min = "0";
-        scrub.max = String(duration);
-        scrub.step = "any";
-        scrub.addEventListener("input", () => setTime(Number(scrub.value)));
-        const time = document.createElement("span");
-        time.className = "player-time";
-        const frame = document.createElement("span");
-        frame.className = "player-frame";
-        const SPEEDS = [0.25, 0.5, 1, 2];
-        const speed = button("player-speed", "Playback rate", "", () => {
-            state.speed = SPEEDS[(SPEEDS.indexOf(state.speed) + 1) % SPEEDS.length];
-        });
-        const loop = button("", "Loop", icon("loop"), () => { state.loop = !state.loop; });
-        bar.append(play, prev, next, scrub, time, frame, speed, loop);
-        document.body.append(bar);
-
-        window.addEventListener("keydown", (e) => {
-            if (e.target instanceof HTMLInputElement && e.target !== scrub) return;
-            if (e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
-            if (e.code === "Space") togglePlay();
-            else if (e.code === "ArrowLeft") stepFrame(-1);
-            else if (e.code === "ArrowRight") stepFrame(1);
-            else if (e.code === "Home") { state.playing = false; setTime(0); }
-            else if (e.code === "End") { state.playing = false; setTime(duration); }
-            else return;
-            e.preventDefault();
-            sync(true);
-        });
-
-        // DOM updates only when something changed; the play icon only on a
-        // play-state change (replacing it every frame would swallow clicks)
-        let shown = null;
-        let shownPlaying = null;
-        function sync(force = false) {
-            const key = `${state.time}|${state.playing}|${state.speed}|${state.loop}`;
-            if (!force && key === shown) return;
-            shown = key;
-            if (state.playing !== shownPlaying) {
-                shownPlaying = state.playing;
-                play.innerHTML = icon(state.playing ? "pause" : "play");
-            }
-            if (document.activeElement !== scrub || state.playing) scrub.value = String(state.time);
-            scrub.style.setProperty("--progress", `${duration > 0 ? (100 * state.time) / duration : 0}%`);
-            time.textContent = `${state.time.toFixed(2)} / ${duration.toFixed(2)} s`;
-            frame.textContent = `frame ${Math.round(state.time * fps) + 1} / ${nFrames}`;
-            speed.textContent = `${state.speed}×`;
-            loop.classList.toggle("active", state.loop);
-        }
-        sync(true);
-        return { sync };
-    }
-
     setupGui();
-    const player = createPlayer();
     resize();
 
     // per-camera uniforms; the benchmark substitutes its own projection matrix
@@ -1088,7 +912,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         if (targets) targets.restart();
         dirty = true;
     };
-    // a camera move or time step: with temporal reuse the next sample reprojects the
+    // a camera move: with temporal reuse the next sample reprojects the
     // accumulation (Max samples counts anew), else it restarts
     const moveSamples = () => {
         if (targets?.temporal && targets.history !== "none") {
@@ -1106,34 +930,19 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
     const animationLoop = () => {
         const delta = clock.getDelta();
         controls.update();
-        if (state.playing && duration > 0) {
-            let t = state.time + delta * state.speed;
-            if (t >= duration) {
-                if (state.loop) {
-                    t %= duration;
-                } else {
-                    t = duration;
-                    state.playing = false;
-                }
-            }
-            setTime(t);
-        }
-        player.sync();
 
         let moved = false;
         if (cameraChanged) {
             updateCameraUniforms();
+            if (sorter) {
+                // camera backward axis (world-matrix Z column), as PlayCanvas passes
+                _sortBackward.setFromMatrixColumn(camera.matrixWorld, 2).normalize();
+                sorter.setCamera(camera.position, _sortBackward);
+            }
             runCapture(); // captured colors depend only on the camera position
             if (ppispPass) ppispPass.update();
             moved = true;
             cameraChanged = false;
-        }
-        // the displacements of a time step need the previous slice (temporal reuse)
-        uniforms.uSliceMoved.value = timeChanged;
-        if (timeChanged) {
-            runSlice(normalizedTime(), targets.temporal);
-            moved = true;
-            timeChanged = false;
         }
         if (moved) moveSamples();
 
@@ -1164,8 +973,10 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
     // An untimed warmup pass over all views, then per view one warmup render and
     // `repeats` timed renders, each ending in a 1x1 readback (GPU completion, not
     // vsync). A timed render is a full frame:
-    // the capture pass, the slice pass at the view's timestamp, the configured
-    // samples per frame plus their accumulation, and the final present.
+    // the capture pass, then for sorted files one blended render (sorting is
+    // untimed by default, "Time sorting" folds a forced re-sort into every timed
+    // render), for stochastic files the configured samples per frame plus their
+    // accumulation and the final present.
     // Without baked cameras a seeded random orbit is used.
     let benchmarkRunning = false;
 
@@ -1207,7 +1018,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         if (Math.abs(up.dot(e1)) > 0.9) e1.set(0, 0, 1);
         e1.cross(up).normalize();
         const e2 = new THREE.Vector3().crossVectors(up, e1).normalize();
-        return Array.from({ length: count }, (_, i) => {
+        return Array.from({ length: count }, () => {
             const azim = rand() * Math.PI * 2;
             const elev = (rand() * 0.9 - 0.2) * (Math.PI / 4); // -9deg .. +31deg
             const r = baseDist * (0.6 + 0.9 * rand());
@@ -1218,7 +1029,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
                     .addScaledVector(up, Math.sin(elev) * r)
                     .add(target),
                 target,
-                timestamp: count > 1 ? i / (count - 1) : 0,
             };
         });
     }
@@ -1233,6 +1043,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         // settings snapshot: GUI changes during the run have no effect
         const [benchW, benchH] = BENCH_RESOLUTIONS[benchSettings.resolution];
         const repeats = Math.max(1, Math.round(benchSettings.repeats));
+        const timeSorting = benchSettings.timeSorting && !stochastic;
         const samples = Math.max(1, Math.round(state.samplesPerFrame));
 
         const useTestCams = model.testCameras.length > 0;
@@ -1280,7 +1091,8 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
                 ? `${state.alphaCorrection ? `alpha-corrected (${uniforms.uHalfDepths.value ? "fp16" : "fp32"}) ` : ""}stochastic transparency, `
                     + `${samples} sample${samples > 1 ? "s" : ""} / frame`
                 : "sorted alpha blending"),
-            kv("slice", "timed (every render, at the view's timestamp)"),
+            ...(stochastic ? [] : [kv("sorting", timeSorting
+                ? "timed (forced re-sort per render)" : "untimed (async, pre-applied)")]),
             kv("stage", captureStage),
             ...(isNeural ? [
                 kv("weights", state.weightSource === "uniform" ? "uniform array" : "texture"),
@@ -1316,14 +1128,29 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         const V = views.length;
         const totalUnits = 2 * V;
 
-        const setView = async (v) => {
+        // apply view v's pose and await its sort order (2 s safety timeout);
+        // `jitter` exceeds the worker's 0.001 dedup epsilon so a repeated sort of
+        // the same view is not skipped
+        const setView = async (v, jitter = 0) => {
             applyPose(v);
+            if (jitter) {
+                camera.position.x += jitter;
+                camera.position.y += jitter;
+                camera.position.z += jitter;
+            }
             updateCameraUniforms();
+            if (!sorter) return;
+            _sortBackward.setFromMatrixColumn(camera.matrixWorld, 2).normalize();
+            await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 2000);
+                onSortApplied = () => { clearTimeout(timer); resolve(); };
+                sorter.setCamera(camera.position, _sortBackward);
+            });
+            onSortApplied = null;
         };
 
         const frame = (v) => {
             runCapture(benchCache);
-            runSlice(views[v].timestamp);
             if (stochastic) {
                 benchTargets.restart();
                 renderSamples(benchTargets, samples);
@@ -1337,7 +1164,9 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         const yieldLoop = () => new Promise((resolve) => setTimeout(resolve, 0));
 
         // untimed warmup pass (shader compilation, allocator and driver warm-up),
-        // then per view: one untimed render, `repeats` timed renders
+        // then per view: (sorted files) sort, one untimed render (absorbs the
+        // sort-attribute upload), `repeats` timed renders, or with "Time sorting" a
+        // forced re-sort + render per sample. Orders are sorted on demand, never cached.
         const viewMeans = [];
         try {
             for (let v = 0; v < V; v++) {
@@ -1350,6 +1179,18 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
                 updateBenchButton(`view ${v + 1}/${V}`, (V + v) / totalUnits);
                 await setView(v);
                 frame(v); // warmup render (absorbs e.g. a fresh sort-attribute upload)
+                if (timeSorting) {
+                    let total = 0;
+                    for (let r = 0; r < repeats; r++) {
+                        const t0 = performance.now();
+                        await setView(v, (r % 2 ? 1 : -1) * 0.002);
+                        frame(v);
+                        total += performance.now() - t0;
+                    }
+                    viewMeans.push(total / repeats);
+                    await yieldLoop();
+                    continue;
+                }
                 const t0 = performance.now();
                 for (let r = 0; r < repeats; r++) frame(v);
                 viewMeans.push((performance.now() - t0) / repeats);
@@ -1361,6 +1202,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
             if (benchSortedRT) benchSortedRT.dispose();
             uniforms.colorCache.value = colorRT.texture;
             if (benchCache !== colorRT) { benchCache.dispose(); buildCaptureMaterial(); }
+            onSortApplied = null;
             updateBenchButton(BENCH_BUTTON_LABEL, null);
             benchCtrl?.enable();
             setOutputSize(savedOutputSize.x, savedOutputSize.y);
@@ -1369,7 +1211,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
             camera.updateProjectionMatrix(); // drop the benchmark projection
             cameraChanged = true;
             restartSamples(); // no history across the benchmark's slices and poses
-            timeChanged = true;
             renderer.setAnimationLoop(animationLoop);
             benchmarkRunning = false;
         }
@@ -1399,7 +1240,8 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
             "background:#101318;color:#cfd2da;border:1px solid rgba(255,255,255,0.2);" +
             "cursor:pointer;order:1;";
         el.textContent =
-            `Benchmark — ${views.length} views × ${repeats} renders, warmup pass\n\n` +
+            `Benchmark — ${views.length} views × ${repeats} renders, ${stochastic ? "" : "re-sorted per view, "}` +
+            `warmup pass\n\n` +
             `${settings}\n\n${statsText}\n\n(tap to dismiss)`;
         el.addEventListener("click", () => el.remove());
         overlayContainer().append(el);
@@ -1486,8 +1328,7 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
 
         gui.add(state, "scaleModifier", 0.05, 2.0, 0.05).name("Scale modifier")
             .onChange(() => {
-                sliceUniforms.uScaleModifier.value = state.scaleModifier;
-                timeChanged = true;
+                uniforms.uScaleModifier.value = state.scaleModifier;
                 restartSamples();
             });
 
@@ -1496,10 +1337,10 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
             const acCtrl = gui.add(state, "alphaCorrection").name("Alpha correction")
                 .onChange(() => restartSamples());
             if (!alphaCorrectable) acCtrl.disable().name("Alpha correction (no float targets)");
-            gui.add(state, "samplesPerFrame", 1, 32, 1).name("Samples / frame");
+            gui.add(state, "samplesPerFrame", 1, 16, 1).name("Samples / frame");
             gui.add(state, "maxSamples", MAX_SAMPLE_OPTIONS).name("Max samples")
                 .onChange(() => { dirty = true; });
-            // reprojects the accumulation on camera moves and time steps instead of restarting it
+            // reprojects the accumulation on camera moves instead of restarting it
             const trCtrl = gui.add(state, "temporalReuse").name("Temporal reuse")
                 .onChange(() => {
                     targets.dispose();
@@ -1548,8 +1389,6 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         modelFolder.add(sceneInfo, "antialiasing").name("AA filter").disable();
         if (needsFloat && !halfFloatTargets) sceneInfo.ppisp += ", RGBA8 fallback";
         modelFolder.add(sceneInfo, "ppisp").name("PPISP").disable();
-        modelFolder.add(sceneInfo, "duration").name("Duration").disable();
-        modelFolder.add(sceneInfo, "fps").name("Frame rate").disable();
         modelFolder.add(sceneInfo, "appearance").name("Appearance").disable();
         modelFolder.add(sceneInfo, "baseRange").name("Base range").disable();
         modelFolder.add(sceneInfo, "testViews").name("Test views").disable();
@@ -1562,6 +1401,8 @@ void main() { outColor = texelFetch(tSource, ivec2(gl_FragCoord.xy), 0); }`,
         benchFolder.add(benchSettings, "resolution", Object.keys(BENCH_RESOLUTIONS))
             .name("Resolution");
         benchFolder.add(benchSettings, "repeats", 1, 100, 1).name("Timed renders / view");
+        // forced re-sort in every timed render (end-to-end novel-view cost)
+        if (!stochastic) benchFolder.add(benchSettings, "timeSorting").name("Time sorting");
         benchCtrl = benchFolder.add({ benchmark: () => runBenchmark() }, "benchmark")
             .name(BENCH_BUTTON_LABEL);
         benchFolder.close();

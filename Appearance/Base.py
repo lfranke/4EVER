@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/Base.py
+"""FEVER/Appearance/Base.py
 
 Base class for the appearance models. Each one owns the appearance-specific per-primitive parameters,
 their initialization, optimizer setup, degree schedule, the rasterizer input mapping, and the ply export.
@@ -15,9 +15,9 @@ import numpy as np
 import Framework
 from Logging import Logger
 from Datasets.utils import View
-from Methods.FEVER4D.Appearance.utils import SH_C0, base_activation, inverse_base_activation, \
+from Methods.FEVER.Appearance.utils import SH_C0, base_activation, inverse_base_activation, \
     residual_activation, color_activation, inverse_color_activation
-from Methods.FEVER4D.FEVER4DCudaBackend import FusedAdam, ObservationClock, initialize_appearance
+from Methods.FEVER.FEVERCudaBackend import FusedAdam, initialize_appearance
 from Optim.adam_utils import extend_param_groups, prune_param_groups, reset_state, sort_param_groups
 from Optim.lr_utils import CosineDecayPolicy
 import Thirdparty.TinyCudaNN as tcnn
@@ -66,8 +66,8 @@ class AppearanceModel(torch.nn.Module):
         """Returns the base colors after the configured base activation (N, 3)."""
         return self.base_activation(self._base_colors)
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the view-dependent color residual for the given unit view directions and timestamp (N, 3)."""
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
+        """Evaluates the view-dependent color residual for the given unit view directions (N, 3)."""
         raise NotImplementedError
 
     def precomputed_colors(
@@ -99,7 +99,7 @@ class AppearanceModel(torch.nn.Module):
 
         # compute the full colors as activation(base + residual)
         base_colors = self.base_colors
-        full_colors = self.color_activation(base_colors + self.residual_colors(view_directions, view.timestamp))
+        full_colors = self.color_activation(base_colors + self.residual_colors(view_directions))
 
         # compute residual-only visualization as abs(activation(base + residual) - activation(base))
         if not render_base:
@@ -108,11 +108,11 @@ class AppearanceModel(torch.nn.Module):
         return full_colors
 
     @torch.no_grad()
-    def initialize_colors(self, indices: torch.Tensor, mask: torch.Tensor, means: torch.Tensor, position: torch.Tensor, timestamp: float, rgbs: torch.Tensor) -> None:
-        """Sets the base colors of the masked primitives so that their colors seen from the given position at the given timestamp match rgbs."""
+    def initialize_colors(self, indices: torch.Tensor, mask: torch.Tensor, means: torch.Tensor, position: torch.Tensor, rgbs: torch.Tensor) -> None:
+        """Sets the base colors of the masked primitives so that their colors seen from the given position match rgbs."""
         target_colors = self.inverse_color_activation(rgbs)
         if self.active_degree > 0:
-            target_colors = target_colors - self.residual_colors(torch.nn.functional.normalize(means - position), timestamp, indices)
+            target_colors = target_colors - self.residual_colors(torch.nn.functional.normalize(means - position), indices)
         selected = indices[mask]
         self._base_colors[selected] = self.inverse_base_activation(target_colors[mask])
         reset_state(self.optimizer, group_names=['base_colors'], indices=selected)
@@ -180,12 +180,7 @@ class AppearanceModel(torch.nn.Module):
 
     def setup_optimizer(self, optimizer_config: Framework.ConfigParameterList) -> None:
         """Creates the optimizer and learning rate schedulers for the appearance parameters."""
-        param_groups = self.param_groups(optimizer_config)
-        # per-primitive groups step in the observation clock, shared groups (mlp weights) stay in the global one
-        for group in param_groups:
-            if group['name'] in self._per_primitive_params:
-                group['gamma'] = optimizer_config.OBSERVATION_CLOCK.GAMMA_GEOMETRY if group['name'] == 'base_colors' else optimizer_config.OBSERVATION_CLOCK.GAMMA_APPEARANCE
-        self.optimizer = FusedAdam(param_groups, lr=0.0, eps=1e-15)
+        self.optimizer = FusedAdam(self.param_groups(optimizer_config), lr=0.0, eps=1e-15)
         self._lr_schedulers = self.lr_schedulers(optimizer_config)
 
     def update_learning_rate(self, iteration: int) -> None:
@@ -194,9 +189,9 @@ class AppearanceModel(torch.nn.Module):
             if (scheduler := self._lr_schedulers.get(param_group['name'])) is not None:
                 param_group['lr'] = scheduler(iteration)
 
-    def optimizer_step(self, observation_clock: ObservationClock | None = None) -> None:
+    def optimizer_step(self) -> None:
         """Performs an optimizer step on the appearance parameters."""
-        self.optimizer.step(observation_clock)
+        self.optimizer.step()
         self.optimizer.zero_grad()
 
     def _assign_parameters(self, param_groups: dict[str, torch.nn.Parameter]) -> None:

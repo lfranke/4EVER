@@ -1,7 +1,7 @@
-from Methods.FEVER4D.Model import FEVER4DModel
-from Methods.FEVER4D.Renderer import FEVER4DRenderer
-from Methods.FEVER4D.Trainer import FEVER4DTrainer
+from Methods.FEVER.Model import FEVERModel
+from Methods.FEVER.Renderer import FEVERRenderer
+from Methods.FEVER.Trainer import FEVERTrainer
 
-MODEL = FEVER4DModel
-RENDERER = FEVER4DRenderer
-TRAINING_INSTANCE = FEVER4DTrainer
+MODEL = FEVERModel
+RENDERER = FEVERRenderer
+TRAINING_INSTANCE = FEVERTrainer

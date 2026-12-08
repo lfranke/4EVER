@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/SH.py"""
+"""FEVER/Appearance/SH.py"""
 
 from typing import Callable
 
@@ -6,8 +6,8 @@ import torch
 import numpy as np
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
-from Methods.FEVER4D.Appearance.utils import SH_C0
+from Methods.FEVER.Appearance.Base import AppearanceModel
+from Methods.FEVER.Appearance.utils import SH_C0
 
 
 class SH(AppearanceModel):
@@ -31,7 +31,7 @@ class SH(AppearanceModel):
             'residual_params': self._cosine_decay_policy(optimizer_config, optimizer_config.LEARNING_RATE_RESIDUAL_PARAMS),
         }
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
         """Evaluates the band sum beyond the constant band for all or the indexed primitives (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         x, y, z = directions[:, :, None].unbind(dim=1)

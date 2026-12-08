@@ -32,20 +32,13 @@ precision highp float;
 //     its optical depth -ln(1 - alpha); the resolve pass normalizes the color
 //     sum and scales it by the exact coverage 1 - exp(-sum).
 // TEMPORAL (temporal reuse, see temporal.frag): the default pass also writes the
-// survivor's view depth and its primitive's world displacement since the
-// previous frame into a motion target, and the ACCUMULATE pass adds the
-// visibility-weighted displacement into a third (half-float) target.
+// survivor's view depth into a motion target.
 // OVERLAP: a surviving fragment's depth is sampled within its segment from
 // the distribution of the first scattering event, so overlapping ellipsoids
 // converge to exact volume rendering of the summed densities (otherwise the
 // segment midpoint orders whole fragments); in the ACCUMULATE pass its
 // visibility per depth sample is the probability that its own first event
 // precedes that sample (biased inside the ratio estimator, see README).
-// The model's render mode (header field) adds one define:
-//   CENTER_ORDER (mode 0, global sort): the depth sample is the center depth of
-//     the primitive, so the order converges to the global sort; the default
-//     pass keeps the quad's vertex depth (render.vert) and writes no fragment
-//     depth, which keeps the depth test early.
 
 uniform float near, far;
 uniform vec3 uForward;
@@ -65,12 +58,6 @@ flat in vec4 rgba;
 flat in vec4 ET;
 #ifdef STOCHASTIC
 flat in uint primitiveId;
-#ifdef CENTER_ORDER
-flat in float cZ;
-#endif
-#endif
-#ifdef TEMPORAL
-flat in vec3 vMotion; // world displacement of the primitive since the previous frame
 #endif
 
 #if defined(DEPTH_SAMPLES)
@@ -79,12 +66,9 @@ layout(location = 1) out vec4 depth1;
 #elif defined(ACCUMULATE)
 layout(location = 0) out vec4 sumColor;   // rgb = sum alpha * color * vis, a = sum alpha * vis
 layout(location = 1) out vec4 sumOptical; // r = sum of -ln(1 - alpha) (single-channel target)
-#ifdef TEMPORAL
-layout(location = 2) out vec4 sumMotion;  // rgb = sum alpha * vis * displacement
-#endif
 #elif defined(TEMPORAL)
 layout(location = 0) out vec4 fragColor;
-layout(location = 1) out vec4 fragMotion; // x = view depth, yzw = world displacement
+layout(location = 1) out vec4 fragMotion; // r = view depth (single-channel target)
 #else
 out vec4 fragColor;
 #endif
@@ -203,11 +187,7 @@ void main () {
     for (int k = 0; k < 8; k++) {
         float u = fract(u0 + float(k) * 0.125);
         bool hit = u < alpha;
-#ifdef CENTER_ORDER
-        d[k] = hit ? depthSample(cZ) : 1.0;
-#else
         d[k] = hit ? depthSample(survivorDepth(u, zMin, zMid, zMax, rate, scale)) : 1.0;
-#endif
         survived = survived || hit;
     }
     if (!survived) // no depth sample: skip the blend traffic
@@ -233,27 +213,20 @@ void main () {
             ? 1.0 : clamp((1.0 - exp(-opticalDepthToSample)) / alpha, 0.0, 1.0);
     }
     vis *= 0.125;
-#elif defined(CENTER_ORDER)
-    float vis = fractionBehind(samples0, samples1, cZ);
 #else
     float vis = fractionBehind(samples0, samples1, lambda * dz);
 #endif
     sumColor = vec4(rgba.rgb * (alpha * vis), alpha * vis);
     sumOptical = vec4(opticalDepth, 0.0, 0.0, 0.0);
-#ifdef TEMPORAL
-    sumMotion = vec4(alpha * vis * vMotion, 0.0);
-#endif
 #else
     float u = toUnit(randomSeed());
     if (u >= alpha)
         discard;
     float depth = survivorDepth(u, zMin, zMid, zMax, rate, scale);
-#ifndef CENTER_ORDER // the quad's vertex depth is the center depth already
     gl_FragDepth = mapDepth(depth);
-#endif
     fragColor = vec4(rgba.rgb, 1.0);
 #ifdef TEMPORAL
-    fragMotion = vec4(depth, vMotion);
+    fragMotion = vec4(depth, 0.0, 0.0, 0.0);
 #endif
 #endif
 }

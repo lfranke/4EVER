@@ -1,4 +1,4 @@
-"""FEVER4D/Loss.py"""
+"""FEVER/Loss.py"""
 
 import torch
 import torchmetrics
@@ -7,7 +7,7 @@ from Framework import ConfigParameterList
 from Optim.Losses.Base import BaseLoss
 from Optim.Losses.DSSIM import fused_dssim
 from Thirdparty.FusedSSIM import FusedSSIMMap
-from Methods.FEVER4D.Model import FEVER4DModel
+from Methods.FEVER.Model import FEVERModel
 
 
 def alpha_regularization(input: torch.Tensor | None) -> torch.Tensor | float:
@@ -38,8 +38,8 @@ def per_pixel_color_losses(input: torch.Tensor, target: torch.Tensor) -> tuple[t
     return l1_map, dssim_map
 
 
-class FEVER4DLoss(BaseLoss):
-    def __init__(self, loss_config: ConfigParameterList, model: FEVER4DModel) -> None:
+class FEVERLoss(BaseLoss):
+    def __init__(self, loss_config: ConfigParameterList, model: FEVERModel) -> None:
         super().__init__()
         # with learned confidences, the per-pixel color losses are weighted by the rendered confidence map
         self.per_pixel = model.primitives.confidences is not None
