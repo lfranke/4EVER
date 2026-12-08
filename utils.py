@@ -1,4 +1,4 @@
-"""FEVER4D/utils.py"""
+"""FasterHTGS4D/utils.py"""
 
 import io
 import warnings
@@ -132,8 +132,8 @@ def factorize_4d_rotation(R: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @dataclass(init=False)
-class EllipsoidalPointCloud4D(BasicPointCloud):
-    """Point cloud with per-point 4d ellipsoid attributes, missing attributes default to those of the FEVER4D initialization."""
+class GaussianPointCloud4D(BasicPointCloud):
+    """Point cloud with per-point 4d Gaussian attributes, missing attributes default to those of the FasterHTGS4D initialization."""
     timestamps: torch.Tensor  # (N, 1) tensor containing the timestamps in normalized time
     temporal_sigmas: torch.Tensor  # (N, 1) tensor containing the temporal sigmas in normalized time
     velocities: torch.Tensor | None = None  # (N, 3) tensor containing the velocities in scene units per unit of normalized time (optional)
@@ -167,7 +167,7 @@ class EllipsoidalPointCloud4D(BasicPointCloud):
         super().__post_init__()
 
     def __repr__(self):
-        return f'EllipsoidalPointCloud4D with {self.n_points:,} points'
+        return f'GaussianPointCloud4D with {self.n_points:,} points'
 
     @classmethod
     def from_temporal(
@@ -176,7 +176,7 @@ class EllipsoidalPointCloud4D(BasicPointCloud):
         static_scales: torch.Tensor | None = None,
         initial_scale_multiplier: float = 1.0,
         initial_opacity: float = 0.1,
-    ) -> 'EllipsoidalPointCloud4D':
+    ) -> 'GaussianPointCloud4D':
         """Static points get a random timestamp and a temporal sigma of sqrt(0.2), keyframe points their timestamp and half the keyframe
         spacing; with static_scales, keyframe points get 0.5 times the rms 3-nn distance."""
         if not isinstance(point_cloud, TemporalPointCloud):

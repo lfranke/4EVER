@@ -1,12 +1,12 @@
-"""FEVER4D/Appearance/SV.py"""
+"""FasterHTGS4D/Appearance/SV.py"""
 
 from typing import Callable
 
 import torch
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
-from Methods.FEVER4D.Appearance.utils import fibonacci_sphere
+from Methods.FasterHTGS4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS4D.Appearance.utils import fibonacci_sphere
 
 
 class SV(AppearanceModel):
@@ -53,7 +53,7 @@ class SV(AppearanceModel):
         self.active_degree = self.max_degree
 
     def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the soft spherical Voronoi mixture for all or the indexed primitives (N, 3)."""
+        """Evaluates the soft spherical Voronoi mixture for all or the indexed Gaussians (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         sites = torch.nn.functional.normalize(residual_params[:, :self.active_degree, 0:3], dim=-1)
         taus = residual_params[:, :self.active_degree, 3].exp()

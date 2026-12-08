@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/Neural.py"""
+"""FasterHTGS4D/Appearance/Neural.py"""
 
 from typing import Callable
 
@@ -6,9 +6,9 @@ import torch
 
 import Framework
 from Logging import Logger
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
-from Methods.FEVER4D.Appearance.utils import frequency_encode, compute_sh_degrees
-from Methods.FEVER4D.FEVER4DCudaBackend import initialize_residual_mlp
+from Methods.FasterHTGS4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS4D.Appearance.utils import frequency_encode, compute_sh_degrees
+from Methods.FasterHTGS4D.FasterHTGS4DCudaBackend import initialize_residual_mlp
 from Optim.lr_utils import LRDecayPolicy
 import Thirdparty.TinyCudaNN as tcnn
 
@@ -69,14 +69,14 @@ class Neural(AppearanceModel):
         )
 
     def _initialize_residual_parameters(self, n_primitives: int) -> None:
-        """Creates and registers zero-initialized per-primitive mlp input features."""
+        """Creates and registers zero-initialized per-Gaussian mlp input features."""
         residual_params = torch.zeros((n_primitives, self.n_feature_dims), dtype=torch.float32, device='cuda')
         self._residual_params = torch.nn.Parameter(residual_params)
 
     def param_groups(self, optimizer_config: Framework.ConfigParameterList) -> list[dict]:
         """Adds the optimizer parameter group of the shared mlp weights (excluded from densification)."""
-        # the mlp receives dense gradients from every visible primitive each step, so its second moment
-        # can track a much shorter horizon than the sparsely updated per-primitive groups (beta2 0.99)
+        # the mlp receives dense gradients from every visible Gaussian each step, so its second moment
+        # can track a much shorter horizon than the sparsely updated per-Gaussian groups (beta2 0.99)
         return super().param_groups(optimizer_config) + [
             {'params': [self.residual_mlp.params], 'lr': optimizer_config.LEARNING_RATE_MLP_WEIGHTS, 'betas': (0.9, 0.99), 'name': 'mlp_weights'},
         ]
@@ -103,7 +103,7 @@ class Neural(AppearanceModel):
         return {'base_colors': self._base_colors, 'residual_params': self._residual_params, 'mlp_weights': self.residual_mlp.params}
 
     def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the residual mlp via tcnn's python bindings for all or the indexed primitives (N, 3)."""
+        """Evaluates the residual mlp via tcnn's python bindings for all or the indexed Gaussians (N, 3)."""
         sh_values = compute_sh_degrees(directions, self.active_degree, self.appearance_config.NEURAL.SH_DEGREES)
         if self.appearance_config.NEURAL.TIME_INPUT:
             sh_values[:, 0] = 2.0 * timestamp - 1.0

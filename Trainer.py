@@ -1,4 +1,4 @@
-"""FEVER4D/Trainer.py"""
+"""FasterHTGS4D/Trainer.py"""
 
 import torch
 
@@ -8,8 +8,8 @@ from Datasets.utils import BasicPointCloud, TemporalPointCloud, apply_background
 from Logging import Logger
 from Methods.Base.GuiTrainer import GuiTrainer
 from Methods.Base.utils import pre_training_callback, training_callback, post_training_callback
-from Methods.FEVER4D.Loss import FEVER4DLoss
-from Methods.FEVER4D.utils import enable_expandable_segments, carve, EllipsoidalPointCloud4D
+from Methods.FasterHTGS4D.Loss import FasterHTGS4DLoss
+from Methods.FasterHTGS4D.utils import enable_expandable_segments, carve, GaussianPointCloud4D
 from Optim.knn_utils import compute_knn_distances
 from Optim.point_cloud_utils import compute_dense_4d_point_cloud
 from Optim.Samplers.DatasetSamplers import DatasetSampler, TemporalDatasetSampler
@@ -25,9 +25,9 @@ from Optim.Samplers.TorchLoader import get_batch_iterator, get_torch_dataloader
     DENSIFICATION_END_ITERATION=24_900,  # should be set to 14900 when using ADC; while official code states 15000, densification actually stops at 14900 there
     DENSIFICATION_INTERVAL=100,
     MAX_PRIMITIVES=1_000_000,  # not used with ADC
-    MORTON_ORDERING_INTERVAL=5_000,  # lowering to 2500 or 1000 may improve performance when number of primitives is high
+    MORTON_ORDERING_INTERVAL=5_000,  # lowering to 2500 or 1000 may improve performance when number of Gaussians is high
     MORTON_ORDERING_END_ITERATION=25_000,  # should be set to 15000 when using ADC
-    DENSIFICATION_MIN_OPACITY=0.005,  # primitives below this opacity are pruned or relocated
+    DENSIFICATION_MIN_OPACITY=0.005,  # Gaussians below this opacity are pruned, relocated, or never copied
     ADC=Framework.ConfigParameterList(
         GRAD_THRESHOLD=0.0002,
         PERCENT_DENSE=0.01,
@@ -39,14 +39,16 @@ from Optim.Samplers.TorchLoader import get_batch_iterator, get_torch_dataloader
     ),
     CONFIDENCE=Framework.ConfigParameterList(
         RELOCATION_INTERVAL=400,  # iterations between relocations, counted from the densification start
-        COLOR_INITIALIZATION_ITERATIONS=400,  # iterations a relocated primitive awaits color initialization
-        RELOCATE_HUGE_FAINT_PRIMITIVES=True,  # also relocates huge low-density primitives
+        COLOR_INITIALIZATION_ITERATIONS=400,  # iterations a relocated Gaussian awaits color initialization
     ),
-    LONG_AXIS_SPLIT=False,  # tiles split, relocated and added primitives along the longest axis of their elongated source instead of stacking them (see https://arxiv.org/abs/2508.12313)
-    USE_3D_FILTER=True,  # lower-bounds the primitive radii by one pixel at the closest training camera (see appendix of https://arxiv.org/abs/2602.09999)
+    FILTER_3D=Framework.ConfigParameterList(
+        USE=True,
+        FILTER_VARIANCE=0.09023212773,  # matches the rasterizer's anti-aliasing filter (1 / max_cutoff_sq)
+    ),
     USE_TEMPORAL_FILTER=True,  # primitives span at least two frames to avoid temporal aliasing
     USE_RANDOM_BACKGROUND_COLOR=False,  # prevents the model from overfitting to the background color
     FIT_UNSEEN_CAMERA_PPISP=True,  # if True, PPISP is fitted to the test cameras unseen during training (e.g., N3DV cam00) for 5000 steps after training
+    MIN_OPACITY_AFTER_TRAINING=1 / 255,
     INITIALIZATION=Framework.ConfigParameterList(
         IGNORE_DATASET=False,  # if True, the point cloud from the dataset will be ignored
         USE_DENSE=True,  # if True, triangulates the moving content per keyframe with velocities (static points: the dataset's or triangulated plates)
@@ -58,14 +60,9 @@ from Optim.Samplers.TorchLoader import get_batch_iterator, get_torch_dataloader
     LOSS=Framework.ConfigParameterList(
         LAMBDA_L1=0.8,  # weight for the per-pixel L1 loss on the rgb image
         LAMBDA_DSSIM=0.2,  # weight for the DSSIM loss on the rgb image
-        LAMBDA_OPACITY_REGULARIZATION=0.01,  # should be set to 0.0 when using ADC (0.001 with core regularization)
+        LAMBDA_OPACITY_REGULARIZATION=0.01,  # should be set to 0.0 when using ADC
         LAMBDA_SCALE_REGULARIZATION=0.01,  # should be set to 0.0 when using ADC
         REGULARIZATION_END_ITERATION=25_000,  # end of the opacity and scale regularization
-        LAMBDA_DISTORTION=0.0,  # weight for the mip-NeRF 360 distortion loss over the core (RENDER_MODE 3 or 4)
-        LAMBDA_COLOR_VARIANCE=0.0,  # weight for the color variance loss (CoMe, https://arxiv.org/abs/2603.24725; RENDER_MODE 0, 3, or 4)
-        COLOR_VARIANCE_START_ITERATION=20_000,  # start of the color variance loss (SteadySplats, https://arxiv.org/abs/2610.05576)
-        DISTORTION_S_SCALE=10000.0,  # zip-NeRF power-transform scale mapping ray t to the bounded distortion coordinate
-        DISTORTION_NORMALIZE=True,  # normalize core weights inside the loss (removes the shrink-the-core incentive of the raw loss)
     ),
     OPTIMIZER=Framework.ConfigParameterList(
         LEARNING_RATE_MEANS_INIT=0.00016,
@@ -83,12 +80,12 @@ from Optim.Samplers.TorchLoader import get_batch_iterator, get_torch_dataloader
         LEARNING_RATE_MLP_WEIGHTS=0.003,  # only used with the Neural appearance (decayed to 0.1x over training)
         AUTO_OPACITY_LEARNING_RATE=False,  # scales the opacity learning rate within 0.025 and 0.05 based on the training view distribution
         OBSERVATION_CLOCK=Framework.ConfigParameterList(
-            USE=True,  # per-primitive Adam clock: no update without gradient, per-primitive bias correction, step scaled by (1 / visibility)^gamma
+            USE=True,  # per-Gaussian Adam clock: no update without gradient, per-Gaussian bias correction, step scaled by (1 / visibility)^gamma
             GAMMA_GEOMETRY=0.5,  # exponent for geometry and base colors (0.5 restores standard Adam's mean displacement per observation)
-            GAMMA_APPEARANCE=0.0,  # exponent for the view-dependent appearance groups (0 keeps rarely observed primitives close to view-independent)
+            GAMMA_APPEARANCE=0.0,  # exponent for the view-dependent appearance groups (0 keeps rarely observed Gaussians close to view-independent)
             MIN_VISIBILITY=0.015625,  # lower clamp of the visibility estimate (1/64), bounds the step multiplier
-            VISIBILITY_EMA_DECAY=0.99,  # decay of the exponential moving average estimating each primitive's visibility
-            UNOBSERVED_RELOCATION_ITERATIONS=200,  # relocates and prunes primitives without an update for this many iterations (0 = off), as the clock stops the regularizers from fading them
+            VISIBILITY_EMA_DECAY=0.99,  # decay of the exponential moving average estimating each Gaussian's visibility
+            UNOBSERVED_RELOCATION_ITERATIONS=200,  # relocates and prunes Gaussians without an update for this many iterations (0 = off), as the clock stops the regularizers from fading them
         ),
         APPEARANCE_COSINE_DECAY=Framework.ConfigParameterList(
             USE=False,  # cosine-decays the base color + residual param lrs (SV instead: sites + temperatures, all colors constant like its reference)
@@ -99,8 +96,8 @@ from Optim.Samplers.TorchLoader import get_batch_iterator, get_torch_dataloader
         ),
     ),
 )
-class FEVER4DTrainer(GuiTrainer):
-    """Defines the trainer for the FEVER4D variant."""
+class FasterHTGS4DTrainer(GuiTrainer):
+    """Defines the trainer for the FasterHTGS4D variant."""
 
     def __init__(self, **kwargs) -> None:
         self.requires_empty_cache = True
@@ -111,10 +108,6 @@ class FEVER4DTrainer(GuiTrainer):
         super().__init__(**kwargs)
         if self.DENSIFICATION_MODE not in ('adc', 'mcmc', 'confidence'):
             raise Framework.TrainingError(f'DENSIFICATION_MODE must be one of adc/mcmc/confidence, got {self.DENSIFICATION_MODE}')
-        if self.LOSS.LAMBDA_COLOR_VARIANCE > 0.0 and self.renderer.RENDER_MODE not in (0, 3, 4):
-            raise Framework.TrainingError(f'LAMBDA_COLOR_VARIANCE requires RENDER_MODE 0, 3, or 4, got {self.renderer.RENDER_MODE}')
-        if self.LOSS.LAMBDA_DISTORTION > 0.0 and self.renderer.RENDER_MODE not in (3, 4):
-            raise Framework.TrainingError(f'LAMBDA_DISTORTION requires RENDER_MODE 3 or 4, got {self.renderer.RENDER_MODE}')
         self.train_sampler = None
         self.train_loader = None
         self.loss = None
@@ -167,7 +160,7 @@ class FEVER4DTrainer(GuiTrainer):
             if self.INITIALIZATION.ENABLE_CARVING:
                 positions = carve(positions, dataset, self.INITIALIZATION.CARVING_IN_ALL_FRUSTUMS, self.INITIALIZATION.CARVING_ENFORCE_ALPHA)
             point_cloud = BasicPointCloud(positions)
-        point_cloud = EllipsoidalPointCloud4D.from_temporal(point_cloud, static_scales, initial_scale_multiplier, initial_opacity)
+        point_cloud = GaussianPointCloud4D.from_temporal(point_cloud, static_scales, initial_scale_multiplier, initial_opacity)
 
         if self.OPTIMIZER.AUTO_OPACITY_LEARNING_RATE:
             # scenes with training views further apart get a larger opacity learning rate
@@ -176,24 +169,21 @@ class FEVER4DTrainer(GuiTrainer):
             distance_ratio = 0.3536 / mean_knn_distance
             self.OPTIMIZER.LEARNING_RATE_OPACITIES = min(max(0.025 * distance_ratio ** -0.6, 0.025), 0.05)
             Logger.log_info(f'auto opacity lr from mean camera distance {mean_knn_distance:.4f}: {self.OPTIMIZER.LEARNING_RATE_OPACITIES:.3e}')
-        self.model.primitives.appearance.auto_scale_learning_rates(self.OPTIMIZER, camera_centers)  # no-op for anything but NASG/NASGabor
+        self.model.gaussians.appearance.auto_scale_learning_rates(self.OPTIMIZER, camera_centers)  # no-op for anything but NASG/NASGabor
 
-        self.model.primitives.initialize_from_point_cloud(point_cloud, time_range, fps)
-        self.model.primitives.training_setup(self, radius)
+        self.model.gaussians.initialize_from_point_cloud(point_cloud, time_range, fps)
+        self.model.gaussians.training_setup(self, radius)
         if self.DENSIFICATION_MODE == 'adc':
-            self.model.primitives.reset_densification_info()
+            self.model.gaussians.reset_densification_info()
         elif self.DENSIFICATION_MODE == 'confidence':
-            self.model.primitives.reset_relocation_scores()
-            self.model.primitives.reset_densification_info(use_abs_grad=True)
-            self.model.primitives.reset_structural_errors()
-        if self.USE_3D_FILTER:
-            self.model.primitives.setup_3d_filter(dataset)
+            self.model.gaussians.reset_relocation_scores()
+            self.model.gaussians.reset_densification_info(use_abs_grad=True)
+            self.model.gaussians.reset_structural_errors()
+        if self.FILTER_3D.USE:
+            self.model.gaussians.setup_3d_filter(self.FILTER_3D, dataset)
         if self.model.ppisp is not None:
             self.model.ppisp.initialize(dataset, self.NUM_ITERATIONS)
-        # enable the in-kernel distortion output only when the loss actually uses it
-        self.model.primitives.distortion_s_scale = self.LOSS.DISTORTION_S_SCALE if self.LOSS.LAMBDA_DISTORTION > 0.0 else 0.0
-        self.model.primitives.distortion_normalize = self.LOSS.DISTORTION_NORMALIZE
-        self.loss = FEVER4DLoss(loss_config=self.LOSS, model=self.model)
+        self.loss = FasterHTGS4DLoss(loss_config=self.LOSS, model=self.model)
         self.train_camera_positions = camera_centers
 
     @training_callback(priority=120, start_iteration='LOSS.REGULARIZATION_END_ITERATION', end_iteration='LOSS.REGULARIZATION_END_ITERATION')
@@ -208,59 +198,56 @@ class FEVER4DTrainer(GuiTrainer):
     @torch.no_grad()
     def increase_appearance_degree(self, *_) -> None:
         """Increase the used appearance degree up to the maximum."""
-        self.model.primitives.increase_appearance_degree()
+        self.model.gaussians.increase_appearance_degree()
 
     @training_callback(priority=100, start_iteration='DENSIFICATION_START_ITERATION', end_iteration='DENSIFICATION_END_ITERATION', iteration_stride='DENSIFICATION_INTERVAL')
     @torch.no_grad()
     def densify(self, iteration: int, dataset: 'BaseDataset') -> None:
         """Apply densification."""
         if self.DENSIFICATION_MODE == 'mcmc':
-            self.model.primitives.mcmc_densification(
+            self.model.gaussians.mcmc_densification(
                 min_opacity=self.DENSIFICATION_MIN_OPACITY,
                 cap_max=self.MAX_PRIMITIVES,
                 camera_centers=self.train_camera_positions,
                 min_camera_distance=dataset.default_camera.near_plane,
-                long_axis_split=self.LONG_AXIS_SPLIT,
             )
         elif self.DENSIFICATION_MODE == 'confidence':
-            self.model.primitives.confidence_densification(
+            self.model.gaussians.confidence_densification(
                 min_opacity=self.DENSIFICATION_MIN_OPACITY,
                 cap_max=self.MAX_PRIMITIVES,
                 iteration=iteration,
                 relocate=(iteration - self.DENSIFICATION_START_ITERATION) % self.CONFIDENCE.RELOCATION_INTERVAL == 0,
                 camera_centers=self.train_camera_positions,
                 min_camera_distance=dataset.default_camera.near_plane,
-                long_axis_split=self.LONG_AXIS_SPLIT,
-                relocate_huge_faint=self.CONFIDENCE.RELOCATE_HUGE_FAINT_PRIMITIVES,
             )
         else:
-            self.model.primitives.adaptive_density_control(self.ADC.GRAD_THRESHOLD, self.DENSIFICATION_MIN_OPACITY, iteration > self.ADC.OPACITY_RESET_INTERVAL, self.LONG_AXIS_SPLIT)
+            self.model.gaussians.adaptive_density_control(self.ADC.GRAD_THRESHOLD, self.DENSIFICATION_MIN_OPACITY, iteration > self.ADC.OPACITY_RESET_INTERVAL)
             if iteration < self.DENSIFICATION_END_ITERATION:
-                self.model.primitives.reset_densification_info()
+                self.model.gaussians.reset_densification_info()
         if self.requires_empty_cache:
             torch.cuda.empty_cache()
-        if self.USE_3D_FILTER:
-            self.model.primitives.compute_3d_filter(dataset.train())
+        if self.FILTER_3D.USE:
+            self.model.gaussians.compute_3d_filter(dataset.train())
 
     @training_callback(priority=99, end_iteration='MORTON_ORDERING_END_ITERATION', iteration_stride='MORTON_ORDERING_INTERVAL')
     @torch.no_grad()
     def morton_ordering(self, *_) -> None:
-        """Apply morton ordering to all primitive parameters and their optimizer states."""
-        self.model.primitives.apply_morton_ordering()
+        """Apply morton ordering to all Gaussian parameters and their optimizer states."""
+        self.model.gaussians.apply_morton_ordering()
 
-    @training_callback(active='USE_3D_FILTER', priority=95, start_iteration='DENSIFICATION_END_ITERATION', iteration_stride=100)
+    @training_callback(active='FILTER_3D.USE', priority=95, start_iteration='DENSIFICATION_END_ITERATION', iteration_stride=100)
     @torch.no_grad()
     def recompute_3d_filter(self, iteration: int, dataset: 'BaseDataset') -> None:
         """Recompute 3D filter."""
         if self.DENSIFICATION_END_ITERATION < iteration < self.NUM_ITERATIONS - 100:
-            self.model.primitives.compute_3d_filter(dataset.train())
+            self.model.gaussians.compute_3d_filter(dataset.train())
 
     @training_callback(priority=90, start_iteration='ADC.OPACITY_RESET_INTERVAL', end_iteration='DENSIFICATION_END_ITERATION', iteration_stride='ADC.OPACITY_RESET_INTERVAL')
     @torch.no_grad()
     def reset_opacities(self, *_) -> None:
         """Reset opacities."""
         if self.DENSIFICATION_MODE == 'adc':
-            self.model.primitives.reset_opacities()
+            self.model.gaussians.reset_opacities()
 
     @training_callback(priority=90, start_iteration='ADC.EXTRA_OPACITY_RESET_ITERATION', end_iteration='ADC.EXTRA_OPACITY_RESET_ITERATION')
     @torch.no_grad()
@@ -269,7 +256,7 @@ class FEVER4DTrainer(GuiTrainer):
         # original implementation only supports black or white background, this is an attempt to make it work with any color
         if self.DENSIFICATION_MODE == 'adc' and dataset.default_camera.background_color.sum() != 0.0:
             Logger.log_info('resetting opacities one additional time because using non-black background')
-            self.model.primitives.reset_opacities()
+            self.model.gaussians.reset_opacities()
 
     @training_callback(priority=80)
     def training_iteration(self, iteration: int, dataset: 'BaseDataset') -> None:
@@ -279,37 +266,36 @@ class FEVER4DTrainer(GuiTrainer):
         dataset.train()
         self.loss.train()
         # update learning rate
-        self.model.primitives.update_learning_rate(iteration + 1)
+        self.model.gaussians.update_learning_rate(iteration + 1)
 
-        # confidence-aware densification: statistics while densifying, color initialization until the last relocated primitives expire
+        # confidence-aware densification: statistics while densifying, color initialization until the last relocated Gaussians expire
         confidence_densification = self.DENSIFICATION_MODE == 'confidence'
         densifying = iteration < self.DENSIFICATION_END_ITERATION
         initializing_colors = confidence_densification and iteration <= self.DENSIFICATION_END_ITERATION + self.CONFIDENCE.COLOR_INITIALIZATION_ITERATIONS
         update_densification_info = (self.DENSIFICATION_MODE == 'adc' and densifying) or initializing_colors
-        new_densification_info = torch.zeros_like(self.model.primitives.densification_info) if update_densification_info else None
-        color_init_candidates = self.model.primitives.color_init_candidates() if initializing_colors else None
+        new_densification_info = torch.zeros_like(self.model.gaussians.densification_info) if update_densification_info else None
+        color_init_candidates = self.model.gaussians.color_init_candidates() if initializing_colors else None
 
         for view in next(self.train_loader):
             # render
             bg_color = torch.rand_like(view.camera.background_color) if self.USE_RANDOM_BACKGROUND_COLOR else view.camera.background_color
             structural_error_map = torch.zeros((view.camera.height, view.camera.width), dtype=torch.float32, device='cuda') if confidence_densification and densifying else None
-            image, alpha, distortion, confidence, color_variance, densification_info_single = self.renderer.render_image_training(
+            image, alpha, confidence, densification_info_single = self.renderer.render_image_training(
                 view=view,
                 update_densification_info=update_densification_info,
                 bg_color=bg_color,
                 structural_error_map=structural_error_map,
-                render_color_variance=self.LOSS.LAMBDA_COLOR_VARIANCE > 0.0 and iteration >= self.LOSS.COLOR_VARIANCE_START_ITERATION,
             )
             # calculate loss
             # compose gt with background color if needed  # FIXME: integrate into data model
             rgb_gt = view.rgb
             if (alpha_gt := view.alpha) is not None:
                 rgb_gt = apply_background_color(rgb_gt, alpha_gt, bg_color)
-            loss = self.loss(image, rgb_gt, alpha, distortion, confidence=confidence if iteration >= 500 else None, structural_error_map=structural_error_map, color_variance=color_variance) / self.BATCH_SIZE  # confidence weighting from 500 on
+            loss = self.loss(image, rgb_gt, alpha, confidence=confidence if iteration >= 500 else None, structural_error_map=structural_error_map) / self.BATCH_SIZE  # confidence weighting from 500 on
             # backward
             loss.backward()
             if initializing_colors:
-                self.model.primitives.initialize_colors(view, rgb_gt, iteration, color_init_candidates, densification_info_single[0, color_init_candidates] > 0.0, self.CONFIDENCE.COLOR_INITIALIZATION_ITERATIONS)
+                self.model.gaussians.initialize_colors(view, rgb_gt, iteration, color_init_candidates, densification_info_single[0, color_init_candidates] > 0.0, self.CONFIDENCE.COLOR_INITIALIZATION_ITERATIONS)
             if new_densification_info is not None:
                 new_densification_info += densification_info_single
 
@@ -317,11 +303,11 @@ class FEVER4DTrainer(GuiTrainer):
             batch_visibility_mask = new_densification_info[0] > 0
             new_densification_info[1:, batch_visibility_mask] *= self.BATCH_SIZE / new_densification_info[0, batch_visibility_mask]
             new_densification_info[0].clamp_max_(1.0)
-            self.model.primitives._densification_info += new_densification_info
+            self.model.gaussians._densification_info += new_densification_info
 
         # optimizer step
-        self.model.primitives.optimizer_step()
-        self.model.primitives.post_optimizer_step(inject_noise=self.DENSIFICATION_MODE == 'mcmc' and self.MCMC.ADD_NOISE, apply_temporal_filter=self.USE_TEMPORAL_FILTER)
+        self.model.gaussians.optimizer_step()
+        self.model.gaussians.post_optimizer_step(inject_noise=self.DENSIFICATION_MODE == 'mcmc' and self.MCMC.ADD_NOISE, apply_temporal_filter=self.USE_TEMPORAL_FILTER)
         if self.model.background_model is not None:
             self.model.background_model.step()
         if self.model.ppisp is not None:
@@ -330,9 +316,9 @@ class FEVER4DTrainer(GuiTrainer):
     @training_callback(active='WANDB.ACTIVATE', priority=10, iteration_stride='WANDB.INTERVAL')
     @torch.no_grad()
     def log_wandb(self, iteration: int, dataset: 'BaseDataset') -> None:
-        """Adds primitive count to default Weights & Biases logging."""
+        """Adds Gaussian count to default Weights & Biases logging."""
         Framework.wandb.log({
-            '#primitives': self.model.primitives.spatial_means.shape[0]
+            '#Gaussians': self.model.gaussians.spatial_means.shape[0]
         }, step=iteration)
         # default logging
         super().log_wandb(iteration, dataset)
@@ -341,15 +327,16 @@ class FEVER4DTrainer(GuiTrainer):
     @torch.no_grad()
     def finalize(self, _, dataset: 'BaseDataset') -> None:
         """Clean up after training."""
-        n_primitives = self.model.primitives.training_cleanup(
+        n_gaussians = self.model.gaussians.training_cleanup(
+            min_opacity=self.MIN_OPACITY_AFTER_TRAINING,
             camera_centers=self.train_camera_positions,
             min_camera_distance=dataset.default_camera.near_plane,
         )
-        Logger.log_info(f'final number of primitives: {n_primitives:,}')
-        with open(str(self.output_directory / 'n_primitives.txt'), 'w') as n_primitives_file:
-            n_primitives_file.write(
-                f'Final number of primitives: {n_primitives:,}\n\n'
-                f'N_primitives:{n_primitives}'
+        Logger.log_info(f'final number of Gaussians: {n_gaussians:,}')
+        with open(str(self.output_directory / 'n_gaussians.txt'), 'w') as n_gaussians_file:
+            n_gaussians_file.write(
+                f'Final number of Gaussians: {n_gaussians:,}\n\n'
+                f'N_Gaussians:{n_gaussians}'
             )
         if self.model.ppisp is not None and self.model.ppisp.config.controller_distillation:
             with torch.enable_grad():

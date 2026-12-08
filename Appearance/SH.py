@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/SH.py"""
+"""FasterHTGS4D/Appearance/SH.py"""
 
 from typing import Callable
 
@@ -6,8 +6,8 @@ import torch
 import numpy as np
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
-from Methods.FEVER4D.Appearance.utils import SH_C0
+from Methods.FasterHTGS4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS4D.Appearance.utils import SH_C0
 
 
 class SH(AppearanceModel):
@@ -32,7 +32,7 @@ class SH(AppearanceModel):
         }
 
     def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the band sum beyond the constant band for all or the indexed primitives (N, 3)."""
+        """Evaluates the band sum beyond the constant band for all or the indexed Gaussians (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         x, y, z = directions[:, :, None].unbind(dim=1)
         result = -0.48860251190291987 * y * residual_params[:, 0] \

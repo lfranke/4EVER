@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/SB.py"""
+"""FasterHTGS4D/Appearance/SB.py"""
 
 import math
 from typing import Callable
@@ -6,7 +6,7 @@ from typing import Callable
 import torch
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS4D.Appearance.Base import AppearanceModel
 
 
 class SB(AppearanceModel):

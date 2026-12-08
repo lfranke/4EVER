@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/NASGabor.py"""
+"""FasterHTGS4D/Appearance/NASGabor.py"""
 
 import math
 from typing import Callable
@@ -6,7 +6,7 @@ from typing import Callable
 import torch
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS4D.Appearance.Base import AppearanceModel
 from Optim.knn_utils import compute_knn_distances
 
 
@@ -42,7 +42,7 @@ class NASGabor(AppearanceModel):
         }
 
     def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the active NASGabor lobes for all or the indexed primitives (N, 3)."""
+        """Evaluates the active NASGabor lobes for all or the indexed Gaussians (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         # right-handed lobe frame; only x and z are needed to evaluate a lobe
         cos_theta, cos_phi, cos_tau = residual_params[:, :self.active_degree, 0:3].tanh().clamp(-0.999999, 0.999999).unbind(dim=-1)

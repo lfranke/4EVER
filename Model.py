@@ -1,4 +1,4 @@
-"""FEVER4D/Model.py"""
+"""FasterHTGS4D/Model.py"""
 
 import math
 
@@ -13,9 +13,9 @@ from Datasets.Base import BaseDataset
 from Datasets.utils import View
 from Logging import Logger
 from Methods.Base.Model import BaseModel
-from Methods.FEVER4D.utils import build_4d_rotation, EllipsoidalPointCloud4D
-from Methods.FEVER4D.Appearance import create_appearance_model
-from Methods.FEVER4D.FEVER4DCudaBackend import FusedAdam, ObservationClock, initialize_density_falloff, update_3d_filter, compute_dead_mask
+from Methods.FasterHTGS4D.utils import build_4d_rotation, GaussianPointCloud4D
+from Methods.FasterHTGS4D.Appearance import create_appearance_model
+from Methods.FasterHTGS4D.FasterHTGS4DCudaBackend import FusedAdam, ObservationClock, update_3d_filter, compute_dead_mask, relocation_adjustment
 from Optim.adam_utils import replace_param_group_data, prune_param_groups, extend_param_groups, sort_param_groups, reset_state
 from Optim.lr_utils import LRDecayPolicy
 from Optim.ppisp import PPISPWrapper
@@ -26,18 +26,8 @@ TRUNCATION_VARIANCE_3DGS = -2 * math.log(1 / 255)  # roughly 11.083
 TRUNCATION_SIGMA_3DGS = math.sqrt(TRUNCATION_VARIANCE_3DGS)  # roughly 3.329
 
 
-def get_min_diameter(scales: torch.Tensor) -> torch.Tensor:
-    """Returns the minimum diameter of the primitive."""
-    return torch.min(scales, dim=-1, keepdim=True).values.mul(2.0)
-
-
-def get_max_diameter(scales: torch.Tensor) -> torch.Tensor:
-    """Returns the maximum diameter of the primitive."""
-    return torch.max(scales, dim=-1, keepdim=True).values.mul(2.0)
-
-
-class Ellipsoids(torch.nn.Module):
-    """Stores a set of 4D ellipsoids."""
+class Gaussians(torch.nn.Module):
+    """Stores a set of 4D Gaussians."""
 
     def __init__(self, appearance_config: Framework.ConfigParameterList) -> None:
         super().__init__()
@@ -65,81 +55,75 @@ class Ellipsoids(torch.nn.Module):
         self.lr_spatial_means = 0.0
         self.lr_spatial_means_scheduler = None
         self.frame_duration = 0.0
-        self.distortion_s_scale = 0.0  # > 0 enables the per-pixel distortion output (render mode 3 or 4); set by the trainer from LOSS config
-        self.distortion_normalize = True  # normalize core weights inside the distortion loss; set by the trainer from LOSS config
-        self.max_opacity = 0.99  # transmittance floor (matches EVER)
-        # activations (the raw opacity is the log optical depth along the maximum spatial diameter)
-        self.opacity_activation = lambda x: -torch.expm1(-x.exp())
-        self.inverse_opacity_activation = lambda y: (-torch.log1p(-y.clamp_max(self.max_opacity))).log()
 
     @property
     def spatial_means(self) -> torch.Tensor:
-        """Returns the primitives' spatial means (N, 3)."""
+        """Returns the Gaussians' spatial means (N, 3)."""
         return self._spatial_means
 
     @property
     def temporal_means(self) -> torch.Tensor:
-        """Returns the primitives' temporal means (N, 1)."""
+        """Returns the Gaussians' temporal means (N, 1)."""
         return self._temporal_means
 
     @property
     def means(self) -> torch.Tensor:
-        """Returns the primitives' means (N, 4)."""
+        """Returns the Gaussians' means (N, 4)."""
         return torch.cat([self._spatial_means, self._temporal_means], dim=1)
 
     @property
     def spatial_scales(self) -> torch.Tensor:
-        """Returns the primitives' spatial scales (N, 3)."""
+        """Returns the Gaussians' spatial scales (N, 3)."""
         return self._spatial_scales.exp()
 
     @property
     def raw_spatial_scales(self) -> torch.Tensor:
-        """Returns the primitives' spatial scales in logspace (N, 3)."""
+        """Returns the Gaussians' spatial scales in logspace (N, 3)."""
         return self._spatial_scales
 
     @property
     def temporal_scales(self) -> torch.Tensor:
-        """Returns the primitives' temporal scales (N, 1)."""
+        """Returns the Gaussians' temporal scales (N, 1)."""
         return self._temporal_scales.exp()
 
     @property
     def raw_temporal_scales(self) -> torch.Tensor:
-        """Returns the primitives' temporal scales in logspace (N, 1)."""
+        """Returns the Gaussians' temporal scales in logspace (N, 1)."""
         return self._temporal_scales
 
     @property
     def scales(self) -> torch.Tensor:
-        """Returns the primitives' scales (N, 4)."""
+        """Returns the Gaussians' scales (N, 4)."""
         return torch.cat([self._spatial_scales, self._temporal_scales], dim=1).exp()
 
     @property
     def raw_scales(self) -> torch.Tensor:
-        """Returns the primitives' scales in logspace (N, 4)."""
+        """Returns the Gaussians' scales in logspace (N, 4)."""
         return torch.cat([self._spatial_scales, self._temporal_scales], dim=1)
 
     @property
     def left_isoclinic_rotations(self) -> torch.Tensor:
-        """Returns the primitives' left isoclinic rotations as quaternions (N, 4)."""
+        """Returns the Gaussians' left isoclinic rotations as quaternions (N, 4)."""
         return torch.nn.functional.normalize(self._left_isoclinic_rotations)
 
     @property
     def raw_left_isoclinic_rotations(self) -> torch.Tensor:
-        """Returns the primitives' left isoclinic rotations as unnormalized quaternions (N, 4)."""
+        """Returns the Gaussians' left isoclinic rotations as unnormalized quaternions (N, 4)."""
         return self._left_isoclinic_rotations
 
     @property
     def right_isoclinic_rotations(self) -> torch.Tensor:
-        """Returns the primitives' right isoclinic rotations as quaternions (N, 4)."""
+        """Returns the Gaussians' right isoclinic rotations as quaternions (N, 4)."""
         return torch.nn.functional.normalize(self._right_isoclinic_rotations)
 
     @property
     def raw_right_isoclinic_rotations(self) -> torch.Tensor:
-        """Returns the primitives' right isoclinic rotations as unnormalized quaternions (N, 4)."""
+        """Returns the Gaussians' right isoclinic rotations as unnormalized quaternions (N, 4)."""
         return self._right_isoclinic_rotations
 
     @property
     def rotations(self) -> torch.Tensor:
-        """Returns the primitives' left and right isoclinic rotations as quaternions (N, 8)."""
+        """Returns the Gaussians' left and right isoclinic rotations as quaternions (N, 8)."""
         return torch.cat([
             torch.nn.functional.normalize(self._left_isoclinic_rotations),
             torch.nn.functional.normalize(self._right_isoclinic_rotations)
@@ -147,17 +131,17 @@ class Ellipsoids(torch.nn.Module):
 
     @property
     def raw_rotations(self) -> torch.Tensor:
-        """Returns the primitives' rotations as unnormalized quaternions (N, 8)."""
+        """Returns the Gaussians' rotations as unnormalized quaternions (N, 8)."""
         return torch.cat([self._left_isoclinic_rotations, self._right_isoclinic_rotations], dim=1)
 
     @property
     def opacities(self) -> torch.Tensor:
-        """Returns the primitives' opacities (N, 1)."""
-        return self.opacity_activation(self._opacities)
+        """Returns the Gaussians' opacities (N, 1)."""
+        return self._opacities.sigmoid()
 
     @property
     def raw_opacities(self) -> torch.Tensor:
-        """Returns the primitives' unactivated opacities (N, 1)."""
+        """Returns the Gaussians' unactivated opacities (N, 1)."""
         return self._opacities
 
     @property
@@ -171,7 +155,7 @@ class Ellipsoids(torch.nn.Module):
 
     @property
     def confidences(self) -> torch.Tensor | None:
-        """Returns the primitives' confidences (N, 1), if available."""
+        """Returns the Gaussians' confidences (N, 1), if available."""
         return self._confidences.exp() if self._confidences is not None else None
 
     @property
@@ -181,37 +165,37 @@ class Ellipsoids(torch.nn.Module):
 
     @property
     def relocation_scores(self) -> torch.Tensor:
-        """Returns every primitive's largest impact since the last relocation (N,), inf if placed since then."""
+        """Returns every Gaussian's largest impact since the last relocation (N,), inf if placed since then."""
         return self._relocation_scores
 
     @property
     def structural_errors(self) -> torch.Tensor:
-        """Returns the structural error every primitive contributed to since the last densification step (N,)."""
+        """Returns the structural error every Gaussian contributed to since the last densification step (N,)."""
         return self._structural_errors
 
     @property
     def covariances(self) -> torch.Tensor:
-        """Returns the primitives' covariance matrices (N, 4, 4)."""
+        """Returns the Gaussians' covariance matrices (N, 4, 4)."""
         R = build_4d_rotation(self.left_isoclinic_rotations, self.right_isoclinic_rotations, normalize=False)
         S = torch.diag_embed(self.scales)
         RS = R @ S
         return RS @ RS.transpose(-2, -1)
 
     def opacity_regularization_loss(self) -> torch.Tensor:
-        """Encourages the primitives' opacities to be small."""
+        """Encourages the Gaussians' opacities to be small."""
         return self.opacities.mean()
 
     def scale_regularization_loss(self) -> torch.Tensor:
-        """Encourages the primitives' spatial scales to be small."""
+        """Encourages the Gaussians' spatial scales to be small."""
         return self.spatial_scales.mean()
 
     def increase_appearance_degree(self) -> None:
         """Increases the used appearance degree."""
         self.appearance.increase_degree()
 
-    def setup_3d_filter(self, dataset: 'BaseDataset') -> None:
+    def setup_3d_filter(self, filter_config: Framework.ConfigParameterList, dataset: 'BaseDataset') -> None:
         """Sets up a 3D filter (see appendix of https://arxiv.org/abs/2602.09999)."""
-        Logger.log_info('using 3d filter with a minimum radius of one pixel')
+        Logger.log_info(f'using 3d filter with variance {filter_config.FILTER_VARIANCE}')
         max_focal = 1e-12
         for view in dataset:
             if not isinstance(view.camera, PerspectiveCamera):
@@ -220,7 +204,7 @@ class Ellipsoids(torch.nn.Module):
                 Logger.log_warning('3d filter ignores all distortion parameters')
             max_focal = max(max_focal, max(view.camera.focal_x, view.camera.focal_y))
         # assume max_focal is focal length of the highest resolution camera
-        self.distance2filter = 1.0 / max_focal
+        self.distance2filter = math.sqrt(filter_config.FILTER_VARIANCE) / max_focal
         self.compute_3d_filter(dataset)
 
     def compute_3d_filter(self, dataset: 'BaseDataset', clipping_tolerance: float = 0.15) -> None:
@@ -255,24 +239,24 @@ class Ellipsoids(torch.nn.Module):
         filter_3d = torch.where(visibility_mask, filter_3d, filter_3d_max, out=filter_3d)
         self._filter_3d = filter_3d.log()
 
-    def initialize_from_point_cloud(self, point_cloud: EllipsoidalPointCloud4D, time_range: tuple[float, float], fps: float) -> None:
+    def initialize_from_point_cloud(self, point_cloud: GaussianPointCloud4D, time_range: tuple[float, float], fps: float) -> None:
         """Initializes the model from a point cloud."""
         # temporal anti-aliasing
         duration_in_seconds = time_range[1] - time_range[0]
         self.frame_duration = 1 / (fps * duration_in_seconds)  # in normalized time
-        min_temporal_scale = self.frame_duration  # for primitive extent = 2 * scale
-        Logger.log_info(f'minimum temporal scale set to {min_temporal_scale:.4f} (extent of 2 frames)')
+        min_temporal_sigma = self.frame_duration / TRUNCATION_SIGMA_3DGS  # scale is a sigma; the rendered extent is 2 * TRUNCATION_SIGMA_3DGS * scale
+        Logger.log_info(f'minimum temporal sigma set to {min_temporal_sigma:.4f} (2 frames at the {TRUNCATION_SIGMA_3DGS:.2f}-sigma rendered extent)')
         # initial means
         spatial_means = point_cloud.positions.cuda()
-        n_initial_primitives = spatial_means.shape[0]
+        n_initial_gaussians = spatial_means.shape[0]
         temporal_means = point_cloud.timestamps.cuda()
-        Logger.log_info(f'number of primitives at initialization: {n_initial_primitives:,}')
-        # initial covariances and opacities (the extent is TRUNCATION_SIGMA_3DGS times the Gaussian sigma)
-        spatial_scales, temporal_scales, left_isoclinic_rotations, right_isoclinic_rotations = (tensor.cuda() for tensor in point_cloud.covariance(min_temporal_scale / TRUNCATION_SIGMA_3DGS))
-        spatial_scales, temporal_scales = (spatial_scales * TRUNCATION_SIGMA_3DGS).log(), (temporal_scales * TRUNCATION_SIGMA_3DGS).log()
-        opacities = self.inverse_opacity_activation(point_cloud.opacities.cuda())
+        Logger.log_info(f'number of Gaussians at initialization: {n_initial_gaussians:,}')
+        # initial covariances and opacities
+        spatial_scales, temporal_scales, left_isoclinic_rotations, right_isoclinic_rotations = (tensor.cuda() for tensor in point_cloud.covariance(min_temporal_sigma))
+        spatial_scales, temporal_scales = spatial_scales.log(), temporal_scales.log()
+        opacities = point_cloud.opacities.cuda().logit()
         # initial appearance parameters
-        self.appearance.initialize_parameters(n_initial_primitives, point_cloud.colors)
+        self.appearance.initialize_parameters(n_initial_gaussians, point_cloud.colors)
         # setup parameters
         self._spatial_means = torch.nn.Parameter(spatial_means.contiguous())
         self._temporal_means = torch.nn.Parameter(temporal_means.contiguous())
@@ -298,7 +282,7 @@ class Ellipsoids(torch.nn.Module):
             {'params': [self._opacities], 'lr': training_wrapper.OPTIMIZER.LEARNING_RATE_OPACITIES, 'name': 'opacities', 'gamma': gamma},
         ]
         if training_wrapper.DENSIFICATION_MODE == 'confidence':
-            # confidences in log space, placement iterations of the primitives awaiting color initialization (-1 otherwise)
+            # confidences in log space, placement iterations of the Gaussians awaiting color initialization (-1 otherwise)
             self._confidences = torch.nn.Parameter(torch.zeros_like(self._opacities))
             param_groups.append({'params': [self._confidences], 'lr': 0.00025, 'name': 'confidences', 'gamma': gamma})
             self._color_init_iterations = torch.full((self._spatial_means.shape[0],), -1, dtype=torch.int32, device='cuda')
@@ -328,9 +312,9 @@ class Ellipsoids(torch.nn.Module):
         self.appearance.update_learning_rate(iteration)
 
     def optimizer_step(self) -> None:
-        """Performs an optimizer step on all primitive parameters."""
+        """Performs an optimizer step on all Gaussian parameters."""
         if self.observation_clock is not None:
-            # the means get no regularizer gradient, so a nonzero mean gradient means the primitive was rendered this step
+            # the means get no regularizer gradient, so a nonzero mean gradient means the Gaussian was rendered this step
             grad = self._spatial_means.grad
             visible = grad.ne(0.0).any(dim=1) if grad is not None else self._spatial_means.new_zeros(self._spatial_means.shape[0], dtype=torch.bool)
             self.observation_clock.update(visible)
@@ -340,13 +324,11 @@ class Ellipsoids(torch.nn.Module):
 
     def reset_opacities(self) -> None:
         """Resets the opacities to a fixed value."""
-        target_opacities = self.opacities.clamp_max(0.005)  # matches EVER
-        scales = self.spatial_scales
-        target_opacities_raw = self.inverse_opacity_activation(target_opacities) + (get_min_diameter(scales) / get_max_diameter(scales)).log()  # along the minimum diameter
-        replace_param_group_data(self.optimizer, target_opacities_raw, 'opacities')
+        opacities_new = self._opacities.clamp_max(-4.595119953155518)  # sigmoid(-4.595119953155518) = 0.01
+        replace_param_group_data(self.optimizer, opacities_new, 'opacities')
 
     def _assign_parameters(self, param_groups: dict[str, torch.nn.Parameter]) -> None:
-        """Assign the given primitive parameters."""
+        """Assign the given Gaussian parameters."""
         self._spatial_means = param_groups['spatial_means']
         self._temporal_means = param_groups['temporal_means']
         self._spatial_scales = param_groups['spatial_scales']
@@ -358,7 +340,7 @@ class Ellipsoids(torch.nn.Module):
             self._confidences = param_groups['confidences']
 
     def prune(self, prune_mask: torch.Tensor) -> None:
-        """Prunes primitives that are not visible or too large."""
+        """Prunes Gaussians that are not visible or too large."""
         valid_mask = ~prune_mask
         self._assign_parameters(prune_param_groups(self.optimizer, valid_mask))
         self.appearance.prune_parameters(valid_mask)
@@ -378,7 +360,7 @@ class Ellipsoids(torch.nn.Module):
             self.observation_clock.prune(valid_mask)
 
     def sort(self, ordering: torch.Tensor) -> None:
-        """Applies the given ordering to the primitives."""
+        """Applies the given ordering to the Gaussians."""
         self._assign_parameters(sort_param_groups(self.optimizer, ordering))
         self.appearance.sort_parameters(ordering)
 
@@ -409,15 +391,14 @@ class Ellipsoids(torch.nn.Module):
         """Resets the structural errors to zero."""
         self._structural_errors = torch.zeros(self._spatial_means.shape[0], dtype=torch.float32, device='cuda')
 
-    def adaptive_density_control(self, grad_threshold: float, min_opacity: float, prune_large_primitives: bool, long_axis_split: bool) -> None:
-        """Densify primitives and prune those that are not visible or too large."""
-        raw_opacity_threshold = math.log(-math.log1p(-min_opacity))
+    def adaptive_density_control(self, grad_threshold: float, min_opacity: float, prune_large_gaussians: bool) -> None:
+        """Densify Gaussians and prune those that are not visible or too large."""
         densification_mask = self.densification_info[1] >= grad_threshold * self.densification_info[0].clamp_min(1.0)
         is_small = torch.max(self._spatial_scales, dim=1).values <= math.log(self.percent_dense * self.training_cameras_extent)
 
-        # duplicate small primitives
+        # duplicate small gaussians
         duplicate_mask = densification_mask & is_small
-        n_new_primitives_duplicate = duplicate_mask.sum().item()
+        n_new_gaussians_duplicate = duplicate_mask.sum().item()
         duplicated_spatial_means = self._spatial_means[duplicate_mask]
         duplicated_temporal_means = self._temporal_means[duplicate_mask]
         duplicated_spatial_scales = self._spatial_scales[duplicate_mask]
@@ -427,12 +408,9 @@ class Ellipsoids(torch.nn.Module):
         duplicated_opacities = self._opacities[duplicate_mask]
         duplicated_appearance = self.appearance.select_parameters(duplicate_mask)
 
-        # split large primitives, elongated ones along their longest axis (the parent stays as one of the two children)
+        # split large gaussians
         split_mask = densification_mask & ~is_small
-        tiled_indices = torch.where(split_mask)[0]
-        tiled_indices = tiled_indices[self._is_elongated(tiled_indices)] if long_axis_split else tiled_indices[:0]
-        split_mask[tiled_indices] = False
-        n_new_primitives_split = 2 * split_mask.sum().item()
+        n_new_gaussians_split = 2 * split_mask.sum().item()
         split_spatial_scales = self._spatial_scales[split_mask].exp().expand(2, -1, -1).flatten(end_dim=1)
         split_temporal_scales = self._temporal_scales[split_mask].exp().expand(2, -1, -1).flatten(end_dim=1)
         split_left_isoclinic_rotations = self._left_isoclinic_rotations[split_mask].expand(2, -1, -1).flatten(end_dim=1)
@@ -445,125 +423,81 @@ class Ellipsoids(torch.nn.Module):
         split_temporal_scales = split_temporal_scales.mul(0.625).log()  # 1 / 1.6 = 0.625
         split_opacities = self._opacities[split_mask].expand(2, -1, -1).flatten(end_dim=1)
         split_appearance = self.appearance.select_parameters(split_mask, n_copies=2)
-        n_new_primitives_tiled = tiled_indices.shape[0]
-        tiled_opacities = (self._opacities[tiled_indices] - math.log(2.0)).clamp_min(raw_opacity_threshold)  # halves the optical depth
-        self._opacities[tiled_indices] = tiled_opacities
-        tiled_appearance = self.appearance.select_parameters(tiled_indices)
 
         # incorporate
-        n_new_primitives = n_new_primitives_duplicate + n_new_primitives_split + n_new_primitives_tiled
+        n_new_gaussians = n_new_gaussians_duplicate + n_new_gaussians_split
         self._assign_parameters(extend_param_groups(self.optimizer, {
-            'spatial_means': torch.cat([duplicated_spatial_means, split_spatial_means, self._spatial_means[tiled_indices]]),
-            'temporal_means': torch.cat([duplicated_temporal_means, split_temporal_means, self._temporal_means[tiled_indices]]),
-            'spatial_scales': torch.cat([duplicated_spatial_scales, split_spatial_scales, self._spatial_scales[tiled_indices]]),
-            'temporal_scales': torch.cat([duplicated_temporal_scales, split_temporal_scales, self._temporal_scales[tiled_indices]]),
-            'left_isoclinic_rotations': torch.cat([duplicated_left_isoclinic_rotations, split_left_isoclinic_rotations, self._left_isoclinic_rotations[tiled_indices]]),
-            'right_isoclinic_rotations': torch.cat([duplicated_right_isoclinic_rotations, split_right_isoclinic_rotations, self._right_isoclinic_rotations[tiled_indices]]),
-            'opacities': torch.cat([duplicated_opacities, split_opacities, tiled_opacities]),
+            'spatial_means': torch.cat([duplicated_spatial_means, split_spatial_means]),
+            'temporal_means': torch.cat([duplicated_temporal_means, split_temporal_means]),
+            'spatial_scales': torch.cat([duplicated_spatial_scales, split_spatial_scales]),
+            'temporal_scales': torch.cat([duplicated_temporal_scales, split_temporal_scales]),
+            'left_isoclinic_rotations': torch.cat([duplicated_left_isoclinic_rotations, split_left_isoclinic_rotations]),
+            'right_isoclinic_rotations': torch.cat([duplicated_right_isoclinic_rotations, split_right_isoclinic_rotations]),
+            'opacities': torch.cat([duplicated_opacities, split_opacities]),
         }))
-        self.appearance.extend_parameters(duplicated_appearance, split_appearance, tiled_appearance)
-        if long_axis_split:
-            self._long_axis_split(tiled_indices, torch.arange(self._spatial_means.shape[0] - n_new_primitives_tiled, self._spatial_means.shape[0], device='cuda'))
+        self.appearance.extend_parameters(duplicated_appearance, split_appearance)
         if self.observation_clock is not None:
-            self.observation_clock.extend(n_new_primitives)
+            self.observation_clock.extend(n_new_gaussians)
 
         # if they were set, densification info and 3d filter are now no longer valid
         self._densification_info = None
         self._filter_3d = None
 
         # prune
-        prune_mask = torch.cat([split_mask, torch.zeros(n_new_primitives, dtype=torch.bool, device='cuda')])
-        prune_mask |= self._opacities.flatten() < raw_opacity_threshold
+        prune_mask = torch.cat([split_mask, torch.zeros(n_new_gaussians, dtype=torch.bool, device='cuda')])
+        prune_mask |= self._opacities.flatten() < math.log(min_opacity / (1 - min_opacity))
         prune_mask |= self._left_isoclinic_rotations.mul(self._left_isoclinic_rotations).sum(dim=1) < 1e-8
         prune_mask |= self._right_isoclinic_rotations.mul(self._right_isoclinic_rotations).sum(dim=1) < 1e-8
-        if prune_large_primitives:
+        if prune_large_gaussians:
             prune_mask |= self._spatial_scales.max(dim=1).values > math.log(0.1 * self.training_cameras_extent)
         self.prune(prune_mask)
 
-    def _spatial_axis_lengths(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns the 4d rotations (M, 4, 4), scales (M, 4), and the spatial extent of every axis (M, 4) of the given primitives."""
-        rotations = build_4d_rotation(self.left_isoclinic_rotations[indices], self.right_isoclinic_rotations[indices])
-        scales = self.scales[indices]
-        return rotations, scales, scales * rotations[:, :3, :].norm(dim=1)
-
-    def _is_elongated(self, indices: torch.Tensor) -> torch.Tensor:
-        """Whether the spatially longest axis is at least 1.5 times the second longest and stays within the sequence in time (a slight
-        tilt makes the temporal axis of a long-lived primitive its spatially longest, and copies tiled along it would land outside)."""
-        rotations, scales, lengths = self._spatial_axis_lengths(indices)
-        sorted_lengths, order = lengths.sort(dim=1, descending=True)
-        temporal_extents = (scales * rotations[:, 3, :].abs()).gather(1, order[:, :1])[:, 0]
-        return (sorted_lengths[:, 0] >= 1.5 * sorted_lengths[:, 1]) & (temporal_extents <= 1.0)
-
-    def _long_axis_split(self, sampled_indices: torch.Tensor, copy_indices: torch.Tensor) -> None:
-        """Distributes elongated sampled primitives and their copies along their spatially longest 4d axis (see https://arxiv.org/abs/2508.12313);
-        the tilt of a moving primitive's axis spreads the copies along the motion in time as well."""
-        # rank of each copy among the copies of the same sampled primitive
-        _, inverse, counts_per_unique = sampled_indices.unique(sorted=False, return_inverse=True, return_counts=True)
-        order = torch.argsort(inverse, stable=True)
-        group_start = torch.cumsum(counts_per_unique, dim=0) - counts_per_unique
-        ranks = torch.empty_like(inverse)
-        ranks[order] = torch.arange(sampled_indices.shape[0], device=sampled_indices.device) - group_start[inverse[order]]
-        counts = counts_per_unique[inverse] + 1  # +1 for the original primitive
-        tiled = self._is_elongated(sampled_indices)
-        sampled_indices, copy_indices, ranks, counts = sampled_indices[tiled], copy_indices[tiled], ranks[tiled], counts[tiled].float()
-        rotations, scales, lengths = self._spatial_axis_lengths(sampled_indices)
-        axis = lengths.argmax(dim=1)
-        length = scales.gather(1, axis[:, None])[:, 0]
-        directions = rotations.gather(2, axis[:, None, None].expand(-1, 4, 1))[..., 0]
-        means = torch.cat([self._spatial_means[sampled_indices], self._temporal_means[sampled_indices]], dim=1)
-        # place the sampled primitive and its copies evenly along the longest axis, scale them down to the local cross-section
-        for indices, members in ((sampled_indices, torch.zeros_like(counts)), (copy_indices, ranks + 1.0)):
-            offsets = length * ((2.0 * members + 1.0) / counts - 1.0)
-            member_scales = scales * torch.sqrt((1.0 - (offsets / length).square()).clamp_min(0.0)).clamp_min(0.05)[:, None]
-            member_scales.scatter_(1, axis[:, None], (1.1 * length / counts)[:, None])
-            member_means = means + offsets[:, None] * directions
-            self._spatial_means[indices] = member_means[:, :3]
-            self._temporal_means[indices] = member_means[:, 3:]
-            self._spatial_scales[indices] = member_scales[:, :3].log()
-            self._temporal_scales[indices] = member_scales[:, 3:].log()
-
-    def mcmc_densification(self, min_opacity: float, cap_max: int, camera_centers: torch.Tensor, min_camera_distance: float, long_axis_split: bool) -> None:
-        """Relocates low-opacity/degenerate primitives and adds new ones up to a cap."""
+    def mcmc_densification(self, min_opacity: float, cap_max: int, camera_centers: torch.Tensor, min_camera_distance: float) -> None:
+        """Relocates low-opacity/degenerate Gaussians and adds new ones up to a cap."""
         # relocate
-        raw_opacity_threshold = math.log(-math.log1p(-min_opacity))
+        raw_opacity_threshold = math.log(min_opacity / (1 - min_opacity))
         dead_mask = compute_dead_mask(
             self._spatial_means, self._spatial_scales, self._left_isoclinic_rotations, self._right_isoclinic_rotations, self._opacities,
             camera_centers, raw_opacity_threshold, min_camera_distance,
         )
         if self.unobserved_relocation_iterations > 0 and self.observation_clock is not None:
-            # the clock freezes unobserved primitives, so the regularizers can no longer fade them into the dead mask
+            # the clock freezes unobserved Gaussians, so the regularizers can no longer fade them into the dead mask
             dead_mask |= self.observation_clock.unobserved(self.unobserved_relocation_iterations)
-        n_dead_primitives = dead_mask.sum().item()
-        if n_dead_primitives > 0:
-            # sample existing primitives to copy to the dead ones, with probability proportional to opacity
+        n_dead_gaussians = dead_mask.sum().item()
+        if n_dead_gaussians > 0:
+            # sample existing Gaussians to copy to the dead ones, with probability proportional to opacity
             dead_indices = torch.where(dead_mask)[0]
             alive_indices = torch.where(~dead_mask)[0]
             opacities = self.opacities.flatten()
-            sampled_indices = multinomial(opacities[alive_indices], n_dead_primitives)
+            sampled_indices = multinomial(opacities[alive_indices], n_dead_gaussians)
             sampled_indices = alive_indices[sampled_indices]
 
-            # compute the adjusted opacities
+            # compute the adjusted opacities and scales
             _, inverse, counts_per_unique = sampled_indices.unique(sorted=False, return_inverse=True, return_counts=True)
-            counts = counts_per_unique[inverse] + 1  # +1 for the original primitive
-            adjusted_opacities = self._opacities[sampled_indices] - counts.float().log()[:, None]
-            adjusted_opacities = adjusted_opacities.clamp_min(raw_opacity_threshold)
+            counts = counts_per_unique[inverse] + 1  # +1 for the original Gaussian
+            adjusted_opacities, adjusted_spatial_scales = relocation_adjustment(
+                opacities[sampled_indices],
+                self._spatial_scales[sampled_indices].exp(),
+                counts,
+            )
+            adjusted_opacities = adjusted_opacities.clamp(min_opacity, 1.0 - torch.finfo(torch.float32).eps).logit()
+            adjusted_spatial_scales = adjusted_spatial_scales.log()
 
-            # update existing sampled primitives
+            # update existing sampled Gaussians
             self._opacities[sampled_indices] = adjusted_opacities
+            self._spatial_scales[sampled_indices] = adjusted_spatial_scales
 
-            # copy sampled primitives to the dead ones
+            # copy sampled Gaussians to the dead ones
             self._spatial_means[dead_indices] = self._spatial_means[sampled_indices]
             self._temporal_means[dead_indices] = self._temporal_means[sampled_indices]
-            self._spatial_scales[dead_indices] = self._spatial_scales[sampled_indices]
+            self._spatial_scales[dead_indices] = adjusted_spatial_scales
             self._temporal_scales[dead_indices] = self._temporal_scales[sampled_indices]
             self._left_isoclinic_rotations[dead_indices] = self._left_isoclinic_rotations[sampled_indices]
             self._right_isoclinic_rotations[dead_indices] = self._right_isoclinic_rotations[sampled_indices]
             self._opacities[dead_indices] = adjusted_opacities
             self.appearance.copy_parameters(dead_indices, sampled_indices)
-            if long_axis_split:
-                self._long_axis_split(sampled_indices, dead_indices)
 
-            # reset optimizer state for the sampled primitives and the clock for them and their copies
+            # reset optimizer state for the sampled Gaussians and the clock for them and their copies
             reset_state(self.optimizer, indices=sampled_indices)
             self.appearance.reset_optimizer_state(sampled_indices)
             if self.observation_clock is not None:
@@ -572,56 +506,59 @@ class Ellipsoids(torch.nn.Module):
             # if it was set, densification info is now no longer valid
             self._densification_info = None
 
-        # add new primitives
-        current_n_primitives = self._spatial_means.shape[0]
-        n_target = min(cap_max, int(1.05 * current_n_primitives))
-        n_added_primitives = max(0, n_target - current_n_primitives)
-        if n_added_primitives > 0:
-            # sample existing primitives to duplicate, with probability proportional to opacity
+        # add new Gaussians
+        current_n_points = self._spatial_means.shape[0]
+        n_target = min(cap_max, int(1.05 * current_n_points))
+        n_added_gaussians = max(0, n_target - current_n_points)
+        if n_added_gaussians > 0:
+            # sample existing Gaussians to duplicate, with probability proportional to opacity
             opacities = self.opacities.flatten()
-            sampled_indices = multinomial(opacities, n_added_primitives)
+            sampled_indices = multinomial(opacities, n_added_gaussians)
 
-            # compute the adjusted opacities
+            # compute the adjusted opacities and scales
             _, inverse, counts_per_unique = sampled_indices.unique(sorted=False, return_inverse=True, return_counts=True)
-            counts = counts_per_unique[inverse] + 1  # +1 for the original primitive
-            adjusted_opacities = self._opacities[sampled_indices] - counts.float().log()[:, None]
-            adjusted_opacities = adjusted_opacities.clamp_min(raw_opacity_threshold)
+            counts = counts_per_unique[inverse] + 1  # +1 for the original Gaussian
+            adjusted_opacities, adjusted_spatial_scales = relocation_adjustment(
+                opacities[sampled_indices],
+                self._spatial_scales[sampled_indices].exp(),
+                counts,
+            )
+            adjusted_opacities = adjusted_opacities.clamp(min_opacity, 1.0 - torch.finfo(torch.float32).eps).logit()
+            adjusted_spatial_scales = adjusted_spatial_scales.log()
 
-            # update existing sampled primitives
+            # update existing sampled Gaussians
             self._opacities[sampled_indices] = adjusted_opacities
+            self._spatial_scales[sampled_indices] = adjusted_spatial_scales
 
-            # add new primitives by duplicating the sampled ones
+            # add new Gaussians by duplicating the sampled ones
             sampled_appearance = self.appearance.select_parameters(sampled_indices)
             self._assign_parameters(extend_param_groups(self.optimizer, {
                 'spatial_means': self._spatial_means[sampled_indices],
                 'temporal_means': self._temporal_means[sampled_indices],
-                'spatial_scales': self._spatial_scales[sampled_indices],
+                'spatial_scales': adjusted_spatial_scales,
                 'temporal_scales': self._temporal_scales[sampled_indices],
                 'left_isoclinic_rotations': self._left_isoclinic_rotations[sampled_indices],
                 'right_isoclinic_rotations': self._right_isoclinic_rotations[sampled_indices],
                 'opacities': adjusted_opacities,
             }))
             self.appearance.extend_parameters(sampled_appearance)
-            if long_axis_split:
-                self._long_axis_split(sampled_indices, torch.arange(current_n_primitives, current_n_primitives + n_added_primitives, device='cuda'))
 
-            # reset optimizer state for the sampled primitives
+            # reset optimizer state for the sampled Gaussians
             reset_state(self.optimizer, indices=sampled_indices)
             self.appearance.reset_optimizer_state(sampled_indices)
             if self.observation_clock is not None:
                 self.observation_clock.reset(sampled_indices)
-                self.observation_clock.extend(n_added_primitives)
+                self.observation_clock.extend(n_added_gaussians)
 
             # if they were set, densification info and 3d filter are now no longer valid
             self._densification_info = None
             self._filter_3d = None
 
-    def confidence_densification(self, min_opacity: float, cap_max: int, iteration: int, relocate: bool, camera_centers: torch.Tensor, min_camera_distance: float, long_axis_split: bool, relocate_huge_faint: bool) -> None:
-        """Relocates the lowest-impact and the faint primitives and adds new ones up to a cap, copying mostly high-gradient, low-confidence primitives."""
+    def confidence_densification(self, min_opacity: float, cap_max: int, iteration: int, relocate: bool, camera_centers: torch.Tensor, min_camera_distance: float) -> None:
+        """Relocates the lowest-impact Gaussians and adds new ones up to a cap, copying mostly high-gradient, low-confidence Gaussians."""
         # relocate
-        n_primitives = self._spatial_means.shape[0]
-        raw_opacity_threshold = math.log(-math.log1p(-min_opacity))
-        # primitives at the cameras and unobserved ones, as in MCMC
+        n_gaussians = self._spatial_means.shape[0]
+        # Gaussians at the cameras and unobserved ones, as in MCMC
         dead_mask = compute_dead_mask(
             self._spatial_means, self._spatial_scales, self._left_isoclinic_rotations, self._right_isoclinic_rotations, self._opacities,
             camera_centers, -math.inf, min_camera_distance,
@@ -631,27 +568,21 @@ class Ellipsoids(torch.nn.Module):
         if relocate:
             # the 10 % with the lowest impact (until 5k only those that never contributed, fading out after 10k)
             share = 0.1 if iteration < 10_000 else 0.1 * math.exp(-0.5 * ((iteration - 10_000) / 5_000) ** 2)
-            n_relocated = int(share * n_primitives)
+            n_relocated = int(share * n_gaussians)
             if iteration < 5_000:
                 n_relocated = min(n_relocated, (self._relocation_scores == 0.0).sum().item())
             if n_relocated > 0:
                 dead_mask[torch.topk(self._relocation_scores, n_relocated, largest=False, sorted=False).indices] = True
-            # faint primitives too, as they keep their full footprint (the rasterizer culls Gaussians below 1/255 opacity)
-            optical_depths = self._opacities.flatten()
-            if relocate_huge_faint:
-                # huge low-density primitives count as faint (optical depth over at most a tenth of the camera extent)
-                optical_depths = optical_depths + (math.log(0.05 * self.training_cameras_extent) - self._spatial_scales.max(dim=1).values).clamp_max(0.0)
-            dead_mask |= optical_depths <= raw_opacity_threshold
             self.reset_relocation_scores()
-        n_dead_primitives = dead_mask.sum().item()
+        n_dead_gaussians = dead_mask.sum().item()
 
-        # refill the dead primitives and add new ones up to the cap
-        n_target = min(cap_max, int(1.05 * n_primitives))
-        n_added_primitives = max(0, n_target - n_primitives)
-        n_sampled = n_dead_primitives + n_added_primitives
+        # refill the dead Gaussians and add new ones up to the cap
+        n_target = min(cap_max, int(1.05 * n_gaussians))
+        n_added_gaussians = max(0, n_target - n_gaussians)
+        n_sampled = n_dead_gaussians + n_added_gaussians
         if n_sampled > 0:
-            # sample existing primitives to copy: 80 % by gradient rank (increasingly weighted by inverse confidence rank until 5k),
-            # 20 % by structural error; faint primitives and those awaiting color initialization are skipped
+            # sample existing Gaussians to copy: 80 % by gradient rank (increasingly weighted by inverse confidence rank until 5k),
+            # 20 % by structural error; faint Gaussians and those awaiting color initialization are skipped
             dead_indices = torch.where(dead_mask)[0]
             alive_indices = torch.where(~dead_mask)[0]
             n_alive = alive_indices.shape[0]
@@ -672,66 +603,69 @@ class Ellipsoids(torch.nn.Module):
                 multinomial(weights, n_sampled - n_structural_samples),
             ])]
 
-            # compute the adjusted opacities
+            # compute the adjusted opacities and scales
             _, inverse, counts_per_unique = sampled_indices.unique(sorted=False, return_inverse=True, return_counts=True)
-            counts = counts_per_unique[inverse] + 1  # +1 for the original primitive
-            adjusted_opacities = self._opacities[sampled_indices] - counts.float().log()[:, None]
-            adjusted_opacities = adjusted_opacities.clamp_min(raw_opacity_threshold)
+            counts = counts_per_unique[inverse] + 1  # +1 for the original Gaussian
+            adjusted_opacities, adjusted_spatial_scales = relocation_adjustment(
+                self.opacities[sampled_indices],
+                self.spatial_scales[sampled_indices],
+                counts,
+            )
+            adjusted_opacities = adjusted_opacities.clamp(min_opacity, 1.0 - torch.finfo(torch.float32).eps).logit()
 
-            # sample the spatial means of the copies within the equivalent Gaussians at their own time
-            RS = build_4d_rotation(self.left_isoclinic_rotations[sampled_indices], self.right_isoclinic_rotations[sampled_indices]) * (self.scales[sampled_indices] / TRUNCATION_SIGMA_3DGS)[:, None, :]
+            # sample the spatial means of the copies within the adjusted Gaussians at their own time
+            RS = build_4d_rotation(self.left_isoclinic_rotations[sampled_indices], self.right_isoclinic_rotations[sampled_indices]) \
+                * torch.cat([adjusted_spatial_scales, self.temporal_scales[sampled_indices]], dim=1)[:, None, :]  # cov4d = RS @ RS^T
             RS_spatial, rs_temporal = RS[:, :3, :], RS[:, 3:, :]
             conditional_factor = RS_spatial - (RS_spatial @ rs_temporal.transpose(-2, -1)) @ rs_temporal / rs_temporal.square().sum(dim=-1, keepdim=True).clamp_min(1e-12)
             new_spatial_means = self._spatial_means[sampled_indices] + (conditional_factor @ torch.randn((n_sampled, 4, 1), device='cuda'))[..., 0]
+            adjusted_spatial_scales = adjusted_spatial_scales.log()
 
-            # update existing sampled primitives
+            # update existing sampled Gaussians
             self._opacities[sampled_indices] = adjusted_opacities
+            self._spatial_scales[sampled_indices] = adjusted_spatial_scales
 
-            # copy the first sampled primitives to the dead ones
-            relocated_sources = sampled_indices[:n_dead_primitives]
-            self._spatial_means[dead_indices] = new_spatial_means[:n_dead_primitives]
+            # copy the first sampled Gaussians to the dead ones
+            relocated_sources = sampled_indices[:n_dead_gaussians]
+            self._spatial_means[dead_indices] = new_spatial_means[:n_dead_gaussians]
             self._temporal_means[dead_indices] = self._temporal_means[relocated_sources]
-            self._spatial_scales[dead_indices] = self._spatial_scales[relocated_sources]
+            self._spatial_scales[dead_indices] = adjusted_spatial_scales[:n_dead_gaussians]
             self._temporal_scales[dead_indices] = self._temporal_scales[relocated_sources]
             self._left_isoclinic_rotations[dead_indices] = self._left_isoclinic_rotations[relocated_sources]
             self._right_isoclinic_rotations[dead_indices] = self._right_isoclinic_rotations[relocated_sources]
-            self._opacities[dead_indices] = adjusted_opacities[:n_dead_primitives]
+            self._opacities[dead_indices] = adjusted_opacities[:n_dead_gaussians]
             self._confidences[dead_indices] = self._confidences[relocated_sources]
             self.appearance.copy_parameters(dead_indices, relocated_sources)
 
-            # add new primitives by duplicating the remaining sampled ones
-            added_sources = sampled_indices[n_dead_primitives:]
+            # add new Gaussians by duplicating the remaining sampled ones
+            added_sources = sampled_indices[n_dead_gaussians:]
             added_appearance = self.appearance.select_parameters(added_sources)
             self._assign_parameters(extend_param_groups(self.optimizer, {
-                'spatial_means': new_spatial_means[n_dead_primitives:],
+                'spatial_means': new_spatial_means[n_dead_gaussians:],
                 'temporal_means': self._temporal_means[added_sources],
-                'spatial_scales': self._spatial_scales[added_sources],
+                'spatial_scales': adjusted_spatial_scales[n_dead_gaussians:],
                 'temporal_scales': self._temporal_scales[added_sources],
                 'left_isoclinic_rotations': self._left_isoclinic_rotations[added_sources],
                 'right_isoclinic_rotations': self._right_isoclinic_rotations[added_sources],
-                'opacities': adjusted_opacities[n_dead_primitives:],
+                'opacities': adjusted_opacities[n_dead_gaussians:],
                 'confidences': self._confidences[added_sources],
             }))
             self.appearance.extend_parameters(added_appearance)
 
-            # optionally distribute the copies along the longest axis
-            if long_axis_split:
-                self._long_axis_split(sampled_indices, torch.cat([dead_indices, torch.arange(n_primitives, n_primitives + n_added_primitives, device='cuda')]))
-
-            # reset optimizer state for the sampled primitives and the clock for them and their copies
+            # reset optimizer state for the sampled Gaussians and the clock for them and their copies
             relocated_indices = torch.cat([sampled_indices, dead_indices])
             reset_state(self.optimizer, indices=sampled_indices)
             self.appearance.reset_optimizer_state(sampled_indices)
             if self.observation_clock is not None:
                 self.observation_clock.reset(relocated_indices)
-                self.observation_clock.extend(n_added_primitives)
+                self.observation_clock.extend(n_added_gaussians)
 
-            # exempt sampled primitives and their copies from the next relocation
+            # exempt sampled Gaussians and their copies from the next relocation
             self._relocation_scores[relocated_indices] = float('inf')
-            self._relocation_scores = torch.cat([self._relocation_scores, torch.full((n_added_primitives,), float('inf'), dtype=torch.float32, device='cuda')])
-            # relocated primitives await color initialization, added ones get a single attempt
+            self._relocation_scores = torch.cat([self._relocation_scores, torch.full((n_added_gaussians,), float('inf'), dtype=torch.float32, device='cuda')])
+            # relocated Gaussians await color initialization, added ones get a single attempt
             self._color_init_iterations[dead_indices] = iteration
-            self._color_init_iterations = torch.cat([self._color_init_iterations, torch.zeros(n_added_primitives, dtype=torch.int32, device='cuda')])
+            self._color_init_iterations = torch.cat([self._color_init_iterations, torch.zeros(n_added_gaussians, dtype=torch.int32, device='cuda')])
 
             # if they were set, color initialization candidates and 3d filter are now no longer valid
             self._color_init_candidates = None
@@ -742,14 +676,14 @@ class Ellipsoids(torch.nn.Module):
         self.reset_structural_errors()
 
     def color_init_candidates(self) -> torch.Tensor:
-        """Returns the indices of the primitives that may await color initialization (cached until the next densification or sorting)."""
+        """Returns the indices of the Gaussians that may await color initialization (cached until the next densification or sorting)."""
         if self._color_init_candidates is None:
             self._color_init_candidates = torch.where(self._color_init_iterations >= 0)[0]
         return self._color_init_candidates
 
     @torch.no_grad()
     def initialize_colors(self, view: View, rgb_gt: torch.Tensor, iteration: int, candidates: torch.Tensor, visible: torch.Tensor, n_iterations: int) -> None:
-        """Sets the base colors of pending primitives seen small and in front of the camera to the ground truth colors at their projected centers."""
+        """Sets the base colors of pending Gaussians seen small and in front of the camera to the ground truth colors at their projected centers."""
         if candidates.shape[0] == 0:
             return
         camera = view.camera
@@ -763,7 +697,7 @@ class Ellipsoids(torch.nn.Module):
         depths = positions_view[:, 2]
         x = positions_view[:, 0] / depths * camera.focal_x + camera.center_x
         y = positions_view[:, 1] / depths * camera.focal_y + camera.center_y
-        radii = camera.focal_x * self._spatial_scales[candidates].amax(dim=1).exp() / TRUNCATION_SIGMA_3DGS / depths  # sigma of the equivalent Gaussian
+        radii = camera.focal_x * self._spatial_scales[candidates].amax(dim=1).exp() / depths
         initialize = (placement_iterations >= 0) & visible & (depths > 0.2) & (x >= 0.0) & (x <= camera.width) & (y >= 0.0) & (y <= camera.height) & (radii < 16.0)
         grid = torch.stack([x / camera.width * 2.0 - 1.0, y / camera.height * 2.0 - 1.0], dim=-1)
         rgbs = torch.nn.functional.grid_sample(rgb_gt[None], grid[None, None], mode='bilinear', align_corners=False)[0, :, 0].T
@@ -772,7 +706,7 @@ class Ellipsoids(torch.nn.Module):
         self._color_init_iterations[candidates] = placement_iterations.masked_fill(expired, -1)
 
     def apply_morton_ordering(self) -> None:
-        """Applies Morton ordering to the primitives."""
+        """Applies Morton ordering to the Gaussians."""
         morton_encoding = morton_encode(self._spatial_means.data)
         order = torch.argsort(morton_encoding)
         self.sort(order)
@@ -783,26 +717,25 @@ class Ellipsoids(torch.nn.Module):
 
     @torch.no_grad()
     def post_optimizer_step(self, inject_noise: bool, apply_temporal_filter: bool) -> None:
-        """Applies modifications to the primitives after every optimizer step."""
+        """Applies modifications to the Gaussians after every optimizer step."""
         if self._filter_3d is not None:
             self._spatial_scales.clamp_min_(self._filter_3d)
         if apply_temporal_filter:
-            self._temporal_scales.clamp_min_(math.log(self.frame_duration))
-        self._opacities.clamp_max_(math.log(-math.log1p(-self.max_opacity)))
+            self._temporal_scales.clamp_min_(math.log(self.frame_duration / TRUNCATION_SIGMA_3DGS))
         if inject_noise:
-            # perturb low-opacity primitives within their conditional spatial covariance (t-independent);
-            # temporal means stay fixed so primitives cannot drift outside the observed time range
+            # perturb low-opacity Gaussians within their conditional spatial covariance (t-independent);
+            # temporal means stay fixed so Gaussians cannot drift outside the observed time range
             RS = build_4d_rotation(self.left_isoclinic_rotations, self.right_isoclinic_rotations) * self.scales[:, None, :]  # cov4d = RS @ RS^T
             RS_spatial, rs_temporal = RS[:, :3, :], RS[:, 3:, :]
             b = RS_spatial @ rs_temporal.transpose(-2, -1)  # spatio-temporal covariance (N, 3, 1)
             d = rs_temporal.square().sum(dim=-1, keepdim=True).clamp_min(1e-12)  # temporal variance (N, 1, 1)
             conditional_covariances = RS_spatial @ RS_spatial.transpose(-2, -1) - b @ b.transpose(-2, -1) / d
             noise = (conditional_covariances @ torch.randn_like(self._spatial_means)[..., None]).squeeze(-1)
-            noise.mul_(5e5 * self.lr_spatial_means / TRUNCATION_VARIANCE_3DGS * torch.sigmoid(torch.add(0.5, self.opacities, alpha=-100.0)))
+            noise.mul_(5e5 * self.lr_spatial_means * torch.sigmoid(torch.add(0.5, self.opacities, alpha=-100.0)))
             self._spatial_means.add_(noise)
 
     @torch.no_grad()
-    def training_cleanup(self, camera_centers: torch.Tensor, min_camera_distance: float) -> int:
+    def training_cleanup(self, min_opacity: float, camera_centers: torch.Tensor, min_camera_distance: float) -> int:
         """Cleans the model after training."""
         # densification info, confidence-aware densification state, and 3d filter no longer needed
         self._densification_info = None
@@ -812,10 +745,11 @@ class Ellipsoids(torch.nn.Module):
         self._color_init_candidates = None
         self._filter_3d = None
 
-        # prune degenerate and (under the observation clock) unobserved primitives
+        # prune low-opacity, degenerate, and (under the observation clock) unobserved Gaussians
+        raw_opacity_threshold = math.log(min_opacity / (1 - min_opacity))
         dead_mask = compute_dead_mask(
             self._spatial_means, self._spatial_scales, self._left_isoclinic_rotations, self._right_isoclinic_rotations, self._opacities,
-            camera_centers, -math.inf, min_camera_distance,
+            camera_centers, raw_opacity_threshold, min_camera_distance,
         )
         if self.unobserved_relocation_iterations > 0 and self.observation_clock is not None:
             dead_mask |= self.observation_clock.unobserved(self.unobserved_relocation_iterations)
@@ -841,7 +775,7 @@ class Ellipsoids(torch.nn.Module):
         # construct attributes
         means = self.means.detach().contiguous().cpu().numpy()
         appearance_attributes, appearance_attribute_names = self.appearance.ply_attributes()
-        opacities = self.opacities.logit(eps=1e-6).detach().contiguous().cpu().numpy()  # most viewers expect logit opacities
+        opacities = self.raw_opacities.detach().contiguous().cpu().numpy()  # most viewers expect unactivated opacities
         scales = self.raw_scales.detach().contiguous().cpu().numpy()  # most viewers expect unactivated scales
         rotations = self.rotations.detach().contiguous().cpu().numpy()
         attributes = np.concatenate((means, appearance_attributes, opacities, scales, rotations), axis=1)
@@ -905,9 +839,8 @@ class NeuralEnvironmentMap(torch.nn.Module):
 
 
 @Framework.Configurable.configure(
-    DENSITY_FALLOFF='epanechnikov',  # 'constant' or 'epanechnikov' (1 - r^2)
     APPEARANCE=Framework.ConfigParameterList(
-        TYPE='SH',  # class name of an appearance model from Methods/FEVER4D/Appearance ('SH', 'SV', 'NASG', 'NASGabor', 'Neural', 'SB')
+        TYPE='SH',  # class name of an appearance model from Methods/FasterHTGS4D/Appearance ('SH', 'SV', 'NASG', 'NASGabor', 'Neural', 'SB')
         BASE_ACTIVATION='none',  # 'none' or 'exp' (exp(3x))
         RESIDUAL_ACTIVATION='none',  # 'none', 'tanh', or 'softplus' (beta=10)
         COLOR_ACTIVATION='relu',  # 'none', 'relu', 'softplus' (beta=10), 'sigmoid' (sigmoid(4x)), 'hardsigmoid' (clamp(x + 0.5, 0, 1)), or 'satexp' (1 - exp(-x))
@@ -945,19 +878,18 @@ class NeuralEnvironmentMap(torch.nn.Module):
         CONTROLLER_DISTILLATION=True,
     ),
 )
-class FEVER4DModel(BaseModel):
-    """Defines the FEVER4D model."""
+class FasterHTGS4DModel(BaseModel):
+    """Defines the FasterHTGS4D model."""
 
     def __init__(self, name: str = None) -> None:
         super().__init__(name)
-        self.primitives: Ellipsoids | None = None
+        self.gaussians: Gaussians | None = None
         self.ppisp: PPISPWrapper | None = None
         self.background_model: NeuralEnvironmentMap | None = None
 
-    def build(self) -> 'FEVER4DModel':
+    def build(self) -> 'FasterHTGS4DModel':
         """Builds the model."""
-        initialize_density_falloff(self.DENSITY_FALLOFF)
-        self.primitives = Ellipsoids(self.APPEARANCE)
+        self.gaussians = Gaussians(self.APPEARANCE)
         if self.USE_ENVMAP:
             self.background_model = NeuralEnvironmentMap()
         if self.PPISP.USE:
@@ -967,11 +899,11 @@ class FEVER4DModel(BaseModel):
     def get_ply_dict(self) -> dict[str, np.ndarray | list[str]]:
         """Returns the model as a ply-compatible dictionary using structured numpy arrays."""
         data: dict[str, np.ndarray | list[str]] = {}
-        if self.primitives is None or not (data := self.primitives.as_ply_dict()):
+        if self.gaussians is None or not (data := self.gaussians.as_ply_dict()):
             return data
 
         # add method-specific comments
         splat_render_mode = 'mip-0.1' if Framework.config.RENDERER.PROPER_ANTIALIASING else 'default'
-        data['comments'] = [f'SplatRenderMode: {splat_render_mode}', 'Generated with NeRFICG/FEVER4D']
+        data['comments'] = [f'SplatRenderMode: {splat_render_mode}', 'Generated with NeRFICG/FasterHTGS4D']
 
         return data
