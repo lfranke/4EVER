@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/SB.py"""
+"""FasterHTGS/Appearance/SB.py"""
 
 import math
 from typing import Callable
@@ -6,7 +6,7 @@ from typing import Callable
 import torch
 
 import Framework
-from Methods.FEVER4D.Appearance.Base import AppearanceModel
+from Methods.FasterHTGS.Appearance.Base import AppearanceModel
 
 
 class SB(AppearanceModel):
@@ -39,8 +39,8 @@ class SB(AppearanceModel):
         """For spherical beta, all lobes are activated at once."""
         self.active_degree = self.max_degree
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the active spherical beta lobes for all or the indexed primitives (N, 3)."""
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
+        """Evaluates the active spherical beta lobes for all or the indexed Gaussians (N, 3)."""
         residual_params = self._residual_params if indices is None else self._residual_params[indices]
         theta, phi, b = residual_params[:, :self.active_degree, 0:3].unbind(dim=-1)
         sin_theta = theta.sin()

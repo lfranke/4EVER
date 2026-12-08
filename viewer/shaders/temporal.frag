@@ -1,7 +1,7 @@
 precision highp float;
 
-// Temporal reuse of the stochastic accumulation after a camera move or a time
-// step (Windisch et al., "SteadySplats", arXiv 2610.05576): instead of
+// Temporal reuse of the stochastic accumulation after a camera move
+// (Windisch et al., "SteadySplats", arXiv 2610.05576): instead of
 // restarting, the running mean is reprojected and continued as a self-
 // normalized estimator whose history decays by a per-frame factor delta. With
 // D the per-pixel weight sum (the mean's alpha channel), one new sample gives
@@ -11,8 +11,7 @@ precision highp float;
 // history weight (D <= 1 / (1 - deltaBar)), where the recursion is an
 // exponential moving average with new-sample weight 1 - deltaBar.
 //
-// Reprojection: the pixel's view depth and the world displacement of its
-// primitives since the previous frame come from the sample's motion target;
+// Reprojection: the pixel's view depth comes from the sample's motion target;
 // pixels without a surface reproject at the far plane.
 // The history is read with a 4x4 Catmull-Rom filter. Soft rejection instead of
 // color clamping: with m the L-inf distance of the history from the mean of the
@@ -23,9 +22,8 @@ precision highp float;
 
 uniform highp sampler2D tMean;   // previous running mean, a = weight sum D
 uniform highp sampler2D tSample; // current sample
-uniform highp sampler2D tMotion; // current view depth (0 = no surface), xyz = world displacement
+uniform highp sampler2D tMotion; // current view depth (0 = no surface)
 uniform mat4 uReproject;         // current view space -> previous clip space
-uniform mat4 uPrevViewProj;      // world -> previous clip space (displacements)
 uniform vec4 uUnproject;         // 1 / P00, 1 / P11, P02, P12 of the current projection
 uniform vec2 uSize;              // render size in pixels
 uniform float uFactor;           // render pixels per output pixel
@@ -67,7 +65,6 @@ void main() {
     vec2 ndc = gl_FragCoord.xy / uSize * 2.0 - 1.0;
     vec3 view = vec3((ndc + uUnproject.zw) * uUnproject.xy, -1.0) * z;
     vec4 prevClip = uReproject * vec4(view, 1.0);
-    prevClip -= uPrevViewProj * vec4(motion.yzw, 0.0);
     vec2 prevPixel = (prevClip.xy / prevClip.w * 0.5 + 0.5) * uSize;
     if (!(prevClip.w > 0.0 && all(greaterThanEqual(prevPixel, vec2(2.0))) && all(lessThanEqual(prevPixel, uSize - 2.0)))) {
         outColor = vec4(current, 1.0);

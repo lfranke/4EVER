@@ -1,4 +1,4 @@
-"""FEVER4D/Appearance/utils.py"""
+"""FasterHTGS/Appearance/utils.py"""
 
 import math
 
@@ -16,7 +16,7 @@ def fibonacci_sphere(n: int) -> torch.Tensor:
 
 
 def frequency_encode(features: torch.Tensor, n_frequencies: int) -> torch.Tensor:
-    """Frequency-encodes per-primitive features following tcnn's ordering: per feature sin(2^f*x), cos(2^f*x) for f in [0, n_frequencies)."""
+    """Frequency-encodes per-Gaussian features following tcnn's ordering: per feature sin(2^f*x), cos(2^f*x) for f in [0, n_frequencies)."""
     scaled = features[..., None] * torch.exp2(torch.arange(n_frequencies, dtype=torch.float32, device=features.device))
     return torch.stack([scaled.sin(), scaled.cos()], dim=-1).flatten(start_dim=-3)
 

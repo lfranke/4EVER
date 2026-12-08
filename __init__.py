@@ -1,7 +1,7 @@
-from Methods.FEVER4D.Model import FEVER4DModel
-from Methods.FEVER4D.Renderer import FEVER4DRenderer
-from Methods.FEVER4D.Trainer import FEVER4DTrainer
+from Methods.FasterHTGS.Model import FasterHTGSModel
+from Methods.FasterHTGS.Renderer import FasterHTGSRenderer
+from Methods.FasterHTGS.Trainer import FasterHTGSTrainer
 
-MODEL = FEVER4DModel
-RENDERER = FEVER4DRenderer
-TRAINING_INSTANCE = FEVER4DTrainer
+MODEL = FasterHTGSModel
+RENDERER = FasterHTGSRenderer
+TRAINING_INSTANCE = FasterHTGSTrainer

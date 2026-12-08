@@ -8,7 +8,7 @@ precision highp float;
 // TEMPORAL: also writes the motion target for temporal reuse: the median view
 // depth of the eight stochastic depth samples that hit a surface (0 = none; the
 // median follows the dominant surface where a pixel mixes several depths)
-// and the visibility-weighted world displacement of the fragments.
+// (see temporal.frag).
 
 uniform highp sampler2D tSumColor;
 uniform highp sampler2D tSumOptical;
@@ -16,7 +16,6 @@ uniform highp sampler2D tSumOptical;
 uniform highp sampler2D tSumTail;
 #endif
 #ifdef TEMPORAL
-uniform highp sampler2D tSumMotion;
 uniform highp sampler2D tDepth0;
 uniform highp sampler2D tDepth1;
 uniform float far;
@@ -64,6 +63,6 @@ void main() {
     if (hits == 0 && optical.b > 0.0) // only tail fragments: their alpha-weighted mean depth
         depth = far * texelFetch(tSumTail, pixel, 0).a / optical.b;
 #endif
-    outMotion = vec4(depth, sum.a > 0.0 ? texelFetch(tSumMotion, pixel, 0).rgb / sum.a : vec3(0.0));
+    outMotion = vec4(depth, 0.0, 0.0, 0.0);
 #endif
 }

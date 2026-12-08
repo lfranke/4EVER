@@ -1,8 +1,8 @@
-"""FEVER4D/Appearance/Base.py
+"""FasterHTGS/Appearance/Base.py
 
-Base class for the appearance models. Each one owns the appearance-specific per-primitive parameters,
+Base class for the appearance models. Each one owns the appearance-specific per-Gaussian parameters,
 their initialization, optimizer setup, degree schedule, the rasterizer input mapping, and the ply export.
-During densification and pruning the Ellipsoids module hands masks/indices to the model's
+During densification and pruning the Gaussians module hands masks/indices to the model's
 select/copy/prune/sort/extend parameter methods, which manage the appearance optimizer groups internally.
 """
 
@@ -15,9 +15,9 @@ import numpy as np
 import Framework
 from Logging import Logger
 from Datasets.utils import View
-from Methods.FEVER4D.Appearance.utils import SH_C0, base_activation, inverse_base_activation, \
+from Methods.FasterHTGS.Appearance.utils import SH_C0, base_activation, inverse_base_activation, \
     residual_activation, color_activation, inverse_color_activation
-from Methods.FEVER4D.FEVER4DCudaBackend import FusedAdam, ObservationClock, initialize_appearance
+from Methods.FasterHTGS.FasterHTGSCudaBackend import FusedAdam, initialize_appearance
 from Optim.adam_utils import extend_param_groups, prune_param_groups, reset_state, sort_param_groups
 from Optim.lr_utils import CosineDecayPolicy
 import Thirdparty.TinyCudaNN as tcnn
@@ -26,8 +26,8 @@ import Thirdparty.TinyCudaNN as tcnn
 class AppearanceModel(torch.nn.Module):
     """Base class for appearance models."""
 
-    # names of the per-primitive optimizer groups, used to exclude shared groups (e.g., mlp_weights) from densification
-    _per_primitive_params = ['base_colors', 'residual_params']
+    # names of the per-Gaussian optimizer groups, used to exclude shared groups (e.g., mlp_weights) from densification
+    _per_gaussian_params = ['base_colors', 'residual_params']
 
     def __init__(self, appearance_config: Framework.ConfigParameterList) -> None:
         super().__init__()
@@ -66,8 +66,8 @@ class AppearanceModel(torch.nn.Module):
         """Returns the base colors after the configured base activation (N, 3)."""
         return self.base_activation(self._base_colors)
 
-    def residual_colors(self, directions: torch.Tensor, timestamp: float, indices: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluates the view-dependent color residual for the given unit view directions and timestamp (N, 3)."""
+    def residual_colors(self, directions: torch.Tensor, indices: torch.Tensor | None = None) -> torch.Tensor:
+        """Evaluates the view-dependent color residual for the given unit view directions (N, 3)."""
         raise NotImplementedError
 
     def precomputed_colors(
@@ -87,7 +87,7 @@ class AppearanceModel(torch.nn.Module):
         render_base: bool = True,
         render_residual: bool = True,
     ) -> torch.Tensor:
-        """Computes the primitive colors as activation(base + residual) for all primitives (N, 3)."""
+        """Computes the primitive colors as activation(base + residual) for all Gaussians (N, 3)."""
         # early exit if view-dependent residual is disabled
         if not render_residual or self.active_degree == 0:
             return self.color_activation(self.base_colors) if render_base else torch.zeros_like(self._base_colors)
@@ -99,7 +99,7 @@ class AppearanceModel(torch.nn.Module):
 
         # compute the full colors as activation(base + residual)
         base_colors = self.base_colors
-        full_colors = self.color_activation(base_colors + self.residual_colors(view_directions, view.timestamp))
+        full_colors = self.color_activation(base_colors + self.residual_colors(view_directions))
 
         # compute residual-only visualization as abs(activation(base + residual) - activation(base))
         if not render_base:
@@ -108,11 +108,11 @@ class AppearanceModel(torch.nn.Module):
         return full_colors
 
     @torch.no_grad()
-    def initialize_colors(self, indices: torch.Tensor, mask: torch.Tensor, means: torch.Tensor, position: torch.Tensor, timestamp: float, rgbs: torch.Tensor) -> None:
-        """Sets the base colors of the masked primitives so that their colors seen from the given position at the given timestamp match rgbs."""
+    def initialize_colors(self, indices: torch.Tensor, mask: torch.Tensor, means: torch.Tensor, position: torch.Tensor, rgbs: torch.Tensor) -> None:
+        """Sets the base colors of the masked Gaussians so that their colors seen from the given position match rgbs."""
         target_colors = self.inverse_color_activation(rgbs)
         if self.active_degree > 0:
-            target_colors = target_colors - self.residual_colors(torch.nn.functional.normalize(means - position), timestamp, indices)
+            target_colors = target_colors - self.residual_colors(torch.nn.functional.normalize(means - position), indices)
         selected = indices[mask]
         self._base_colors[selected] = self.inverse_base_activation(target_colors[mask])
         reset_state(self.optimizer, group_names=['base_colors'], indices=selected)
@@ -180,12 +180,7 @@ class AppearanceModel(torch.nn.Module):
 
     def setup_optimizer(self, optimizer_config: Framework.ConfigParameterList) -> None:
         """Creates the optimizer and learning rate schedulers for the appearance parameters."""
-        param_groups = self.param_groups(optimizer_config)
-        # per-primitive groups step in the observation clock, shared groups (mlp weights) stay in the global one
-        for group in param_groups:
-            if group['name'] in self._per_primitive_params:
-                group['gamma'] = optimizer_config.OBSERVATION_CLOCK.GAMMA_GEOMETRY if group['name'] == 'base_colors' else optimizer_config.OBSERVATION_CLOCK.GAMMA_APPEARANCE
-        self.optimizer = FusedAdam(param_groups, lr=0.0, eps=1e-15)
+        self.optimizer = FusedAdam(self.param_groups(optimizer_config), lr=0.0, eps=1e-15)
         self._lr_schedulers = self.lr_schedulers(optimizer_config)
 
     def update_learning_rate(self, iteration: int) -> None:
@@ -194,26 +189,26 @@ class AppearanceModel(torch.nn.Module):
             if (scheduler := self._lr_schedulers.get(param_group['name'])) is not None:
                 param_group['lr'] = scheduler(iteration)
 
-    def optimizer_step(self, observation_clock: ObservationClock | None = None) -> None:
+    def optimizer_step(self) -> None:
         """Performs an optimizer step on the appearance parameters."""
-        self.optimizer.step(observation_clock)
+        self.optimizer.step()
         self.optimizer.zero_grad()
 
     def _assign_parameters(self, param_groups: dict[str, torch.nn.Parameter]) -> None:
-        """Assign the given primitive appearance parameters."""
+        """Assign the given Gaussian appearance parameters."""
         self._base_colors = param_groups['base_colors']
         self._residual_params = param_groups['residual_params']
 
     def prune_parameters(self, valid_mask: torch.Tensor) -> None:
-        """Keeps only the appearance parameters of the given primitives, rebuilding the optimizer groups."""
-        self._assign_parameters(prune_param_groups(self.optimizer, valid_mask, group_names=self._per_primitive_params))
+        """Keeps only the appearance parameters of the given Gaussians, rebuilding the optimizer groups."""
+        self._assign_parameters(prune_param_groups(self.optimizer, valid_mask, group_names=self._per_gaussian_params))
 
     def sort_parameters(self, ordering: torch.Tensor) -> None:
         """Applies the given ordering to the appearance parameters, rebuilding the optimizer groups."""
-        self._assign_parameters(sort_param_groups(self.optimizer, ordering, group_names=self._per_primitive_params))
+        self._assign_parameters(sort_param_groups(self.optimizer, ordering, group_names=self._per_gaussian_params))
 
     def select_parameters(self, selector: torch.Tensor, n_copies: int = 1) -> dict[str, torch.Tensor]:
-        """Returns appearance parameters of the selected primitives (boolean mask or index tensor), repeated n_copies times."""
+        """Returns appearance parameters of the selected Gaussians (boolean mask or index tensor), repeated n_copies times."""
         base_colors = self._base_colors[selector]
         residual_params = self._residual_params[selector]
         if n_copies > 1:
@@ -222,19 +217,19 @@ class AppearanceModel(torch.nn.Module):
         return {'base_colors': base_colors, 'residual_params': residual_params}
 
     def copy_parameters(self, target_indices: torch.Tensor, source_indices: torch.Tensor) -> None:
-        """Copies the appearance parameters between the given primitives in place."""
+        """Copies the appearance parameters between the given Gaussians in place."""
         self._base_colors[target_indices] = self._base_colors[source_indices]
         self._residual_params[target_indices] = self._residual_params[source_indices]
 
     def extend_parameters(self, *new_parameters: dict[str, torch.Tensor]) -> None:
-        """Appends appearance parameters for new primitives (concatenating multiple selections), rebuilding the optimizer groups."""
+        """Appends appearance parameters for new Gaussians (concatenating multiple selections), rebuilding the optimizer groups."""
         merged = new_parameters[0] if len(new_parameters) == 1 else \
             {name: torch.cat([parameters[name] for parameters in new_parameters]) for name in new_parameters[0]}
         self._assign_parameters(extend_param_groups(self.optimizer, merged))
 
     def reset_optimizer_state(self, indices: torch.Tensor) -> None:
-        """Resets the optimizer state of the appearance parameters for the given primitives."""
-        reset_state(self.optimizer, group_names=self._per_primitive_params, indices=indices)
+        """Resets the optimizer state of the appearance parameters for the given Gaussians."""
+        reset_state(self.optimizer, group_names=self._per_gaussian_params, indices=indices)
 
     def teardown_optimizer(self) -> None:
         """Clears any leftover gradients and deletes the optimizer."""

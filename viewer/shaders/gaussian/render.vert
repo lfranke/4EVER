@@ -19,18 +19,11 @@ precision highp float;
 // Defines: SORTED (CPU-sorted back-to-front alpha blending) or STOCHASTIC
 // (stochastic transparency with per-pixel depth), AA_FILTER,
 // HYBRID_CORE with DEPTH_SAMPLES (the quad only covers the core),
-// TEMPORAL (temporal reuse: the world displacement of the conditional mean since
-// the previous frame's slice).
+// TEMPORAL (temporal reuse; no vertex-stage work in 3D).
 
 uniform highp sampler2D colorCache;   // rgb = view-dependent color, a = opacity
-uniform highp sampler2D slice0;       // the time-conditioned primitives (slice pass)
-uniform highp sampler2D slice1;
-uniform highp sampler2D slice2;
-uniform highp sampler2D slice3;
-#ifdef TEMPORAL
-uniform highp sampler2D prevSlice0;   // slice0 of the previous frame's time
-uniform bool uSliceMoved;             // the time changed since the previous frame
-#endif
+uniform highp usampler2D splatData;
+uniform float uScaleModifier;         // global scale multiplier (GUI slider)
 uniform mat4 viewMatrix;
 uniform mat4 projectionMatrix;
 uniform vec3 cameraPos;
@@ -50,14 +43,22 @@ flat out vec4 rgba; // rgb = color, a = opacity
 flat out vec4 ET;   // xyz = parameter-space eye position, w = rho^2
 #ifdef STOCHASTIC
 flat out uint primitiveId;
-#ifdef CENTER_ORDER
-flat out float cZ;  // view depth of the center: the global sort's key
-#endif
-#endif
-#ifdef TEMPORAL
-flat out vec3 vMotion;
 #endif
 
+// @inject splat_decode
+
+mat3 quatToMat3(vec4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float x2 = 2.0 * x, y2 = 2.0 * y, z2 = 2.0 * z;
+    float xx = x * x2, yy = y * y2, zz = z * z2;
+    float xy = x * y2, xz = x * z2, yz = y * z2;
+    float wx = w * x2, wy = w * y2, wz = w * z2;
+    return mat3(
+        vec3(1.0 - (yy + zz), xy + wz, xz - wy),
+        vec3(xy - wz, 1.0 - (xx + zz), yz + wx),
+        vec3(xz + wy, yz - wx, 1.0 - (xx + yy))
+    );
+}
 
 // variance of the anti-aliasing filter relative to the squared pixel footprint
 const float AA_FILTER_SIZE = 1.0 / 11.0825270903; // 1 / (2 ln 255)
@@ -73,53 +74,34 @@ void main () {
     ivec2 texel = ivec2(id % 2048, id / 2048);
     vec4 cached = texelFetch(colorCache, texel, 0);
 
-    vec4 s0 = texelFetch(slice0, texel, 0);
-    if (!(s0.w > 0.0))
-        return;
-    vec4 s1 = texelFetch(slice1, texel, 0);
-    vec4 s2 = texelFetch(slice2, texel, 0);
-    vec3 mean = s0.xyz;
+    uvec4 p = texelFetch(splatData, texel, 0);
+    vec3 mean = vec3(unpackHalf2x16(p.y), unpackHalf2x16(p.z).x);
+    vec3 scales = decodeScales(p.w) * uScaleModifier;
+    mat3 R = quatToMat3(decodeQuatOctXy88R8(quatCode(p.z, p.w)));
     float z = dot(uForward, mean - cameraPos);
-#ifdef CENTER_ORDER
-    cZ = z;
-#endif
 #ifdef AA_FILTER
     float filterScale = z / uMaxFocal;
     float filterVariance = filterScale * filterScale * AA_FILTER_SIZE;
 #else
     float filterVariance = 0.0;
 #endif
+    vec3 variance = scales * scales;
+    vec3 dilated = variance + filterVariance;
 
-    // view-dependent opacity dilation: v^T adj(S + f I) v = v^T A v + f (tr(S) - v^T S v) + f^2
-    vec4 s3 = texelFetch(slice3, texel, 0);
-    mat3 S = mat3(s1.x, s1.y, s1.z, s1.y, s1.w, s2.x, s1.z, s2.x, s2.y);
-    mat3 A = mat3(s2.z, s2.w, s3.x, s2.w, s3.y, s3.z, s3.x, s3.z, s3.w);
-    vec3 v = normalize(mean - cameraPos);
-    float detMulRayVar = dot(v, A * v);
-    float rejection = s1.x + s1.w + s2.y - dot(v, S * v);
-    float detMulRayVarDil = detMulRayVar + filterVariance * (rejection + filterVariance);
-    float opacity = s0.w * sqrt(clamp(detMulRayVar / detMulRayVarDil, 0.0, 1.0));
+    // view-dependent opacity dilation with the view direction in the local frame
+    vec3 viewLocal = transpose(R) * normalize(mean - cameraPos);
+    vec3 r2 = viewLocal * viewLocal;
+    float detMulRayVar = dot(r2, vec3(variance.y * variance.z, variance.z * variance.x, variance.x * variance.y));
+    float detMulRayVarDil = dot(r2, vec3(dilated.y * dilated.z, dilated.z * dilated.x, dilated.x * dilated.y));
+    float opacity = cached.a * sqrt(clamp(detMulRayVar / detMulRayVarDil, 0.0, 1.0));
     if (!(opacity >= uMinAlpha))
         return;
+    // the Mahalanobis radius at which this Gaussian falls to the alpha floor
     float rho2 = 2.0 * log(opacity / uMinAlpha);
-    float rho = sqrt(rho2);
-
-    // Cholesky factor L of the dilated conditional covariance: T = L
-    float L11 = sqrt(s1.x + filterVariance);
-    float L21 = s1.y / L11;
-    float L31 = s1.z / L11;
-    float L22 = sqrt(s1.w + filterVariance - L21 * L21);
-    float L32 = (s2.x - L21 * L31) / L22;
-    float L33 = sqrt(s2.y + filterVariance - L31 * L31 - L32 * L32);
-    if (!(L33 > 0.0)) // a near-singular slice that fp32 pushed indefinite
-        return;
-    mat3 T = rho * mat3(L11, L21, L31, 0.0, L22, L32, 0.0, 0.0, L33);
-    // inverse of the lower-triangular factor
-    float i11 = 1.0 / L11, i22 = 1.0 / L22, i33 = 1.0 / L33;
-    float i21 = -L21 * i11 * i22;
-    float i32 = -L32 * i22 * i33;
-    float i31 = -(L31 * i11 + L32 * i21) * i33;
-    mat3 Tinv = mat3(i11, i21, i31, 0.0, i22, i32, 0.0, 0.0, i33) / rho;
+    vec3 radii = sqrt(dilated * rho2);
+    // T maps parameter space to world space (about the mean)
+    mat3 T = R * mat3(radii.x, 0.0, 0.0, 0.0, radii.y, 0.0, 0.0, 0.0, radii.z);
+    mat3 Tinv = mat3(1.0 / radii.x, 0.0, 0.0, 0.0, 1.0 / radii.y, 0.0, 0.0, 0.0, 1.0 / radii.z) * transpose(R);
 
     // eye in parameter space; the camera inside the primitive culls it like the reference
     vec3 eT = Tinv * (cameraPos - mean);
@@ -161,8 +143,5 @@ void main () {
     ET = vec4(eT, rho2);
 #ifdef STOCHASTIC
     primitiveId = uint(id);
-#endif
-#ifdef TEMPORAL
-    vMotion = uSliceMoved ? mean - texelFetch(prevSlice0, texel, 0).xyz : vec3(0.0);
 #endif
 }

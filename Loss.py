@@ -1,4 +1,4 @@
-"""FEVER4D/Loss.py"""
+"""FasterHTGS/Loss.py"""
 
 import torch
 import torchmetrics
@@ -7,7 +7,7 @@ from Framework import ConfigParameterList
 from Optim.Losses.Base import BaseLoss
 from Optim.Losses.DSSIM import fused_dssim
 from Thirdparty.FusedSSIM import FusedSSIMMap
-from Methods.FEVER4D.Model import FEVER4DModel
+from Methods.FasterHTGS.Model import FasterHTGSModel
 
 
 def alpha_regularization(input: torch.Tensor | None) -> torch.Tensor | float:
@@ -17,20 +17,6 @@ def alpha_regularization(input: torch.Tensor | None) -> torch.Tensor | float:
     return (-x * torch.log(x)).mean()
 
 
-def distortion_loss(input: torch.Tensor | None) -> torch.Tensor | float:
-    """Mean of the per-pixel mip-NeRF 360 distortion map rendered by the backend (render mode 3 or 4)."""
-    if input is None:
-        return torch.tensor(0.0)
-    return input.mean()
-
-
-def color_variance_loss(input: torch.Tensor | None) -> torch.Tensor | float:
-    """Mean of the per-pixel color variance map rendered by the backend (CoMe, https://arxiv.org/abs/2603.24725; render modes 0, 3, and 4)."""
-    if input is None:
-        return torch.tensor(0.0)
-    return input.mean()
-
-
 def per_pixel_color_losses(input: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns the per-pixel L1 and DSSIM maps (3, H, W)."""
     l1_map = torch.nn.functional.l1_loss(input, target, reduction='none')
@@ -38,11 +24,11 @@ def per_pixel_color_losses(input: torch.Tensor, target: torch.Tensor) -> tuple[t
     return l1_map, dssim_map
 
 
-class FEVER4DLoss(BaseLoss):
-    def __init__(self, loss_config: ConfigParameterList, model: FEVER4DModel) -> None:
+class FasterHTGSLoss(BaseLoss):
+    def __init__(self, loss_config: ConfigParameterList, model: FasterHTGSModel) -> None:
         super().__init__()
         # with learned confidences, the per-pixel color losses are weighted by the rendered confidence map
-        self.per_pixel = model.primitives.confidences is not None
+        self.per_pixel = model.gaussians.confidences is not None
         if self.per_pixel:
             self.add_loss_metric('L1_Color', torch.mean, loss_config.LAMBDA_L1)
             self.add_loss_metric('DSSIM_Color', torch.mean, loss_config.LAMBDA_DSSIM)
@@ -50,10 +36,8 @@ class FEVER4DLoss(BaseLoss):
         else:
             self.add_loss_metric('L1_Color', torch.nn.functional.l1_loss, loss_config.LAMBDA_L1)
             self.add_loss_metric('DSSIM_Color', fused_dssim, loss_config.LAMBDA_DSSIM)
-        self.add_loss_metric('OPACITY_REGULARIZATION', model.primitives.opacity_regularization_loss, loss_config.LAMBDA_OPACITY_REGULARIZATION)
-        self.add_loss_metric('SCALE_REGULARIZATION', model.primitives.scale_regularization_loss, loss_config.LAMBDA_SCALE_REGULARIZATION)
-        self.add_loss_metric('DISTORTION', distortion_loss, loss_config.LAMBDA_DISTORTION)
-        self.add_loss_metric('COLOR_VARIANCE', color_variance_loss, loss_config.LAMBDA_COLOR_VARIANCE)
+        self.add_loss_metric('OPACITY_REGULARIZATION', model.gaussians.opacity_regularization_loss, loss_config.LAMBDA_OPACITY_REGULARIZATION)
+        self.add_loss_metric('SCALE_REGULARIZATION', model.gaussians.scale_regularization_loss, loss_config.LAMBDA_SCALE_REGULARIZATION)
         if model.background_model is None:
             self.add_loss_metric('ALPHA_REGULARIZATION', lambda: 0.0, 0.0)
         else:
@@ -69,10 +53,8 @@ class FEVER4DLoss(BaseLoss):
         input: torch.Tensor,
         target: torch.Tensor,
         alpha: torch.Tensor | None = None,
-        distortion: torch.Tensor | None = None,
         confidence: torch.Tensor | None = None,
         structural_error_map: torch.Tensor | None = None,
-        color_variance: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """A given confidence map weights the color loss, a given structural error map is filled with the per-pixel DSSIM."""
         if self.per_pixel:
@@ -99,8 +81,6 @@ class FEVER4DLoss(BaseLoss):
             'ALPHA_REGULARIZATION': {'input': alpha},
             'OPACITY_REGULARIZATION': {},
             'SCALE_REGULARIZATION': {},
-            'DISTORTION': {'input': distortion},
-            'COLOR_VARIANCE': {'input': color_variance},
             'PPISP_REGULARIZATION': {},
             'PSNR': {'preds': input, 'target': target, 'data_range': 1.0}
         })

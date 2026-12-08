@@ -27,14 +27,8 @@ precision highp float;
 //     its optical depth -ln(1 - alpha); the resolve pass normalizes the color
 //     sum and scales it by the exact coverage 1 - exp(-sum).
 // TEMPORAL (temporal reuse, see temporal.frag): the default pass also writes the
-// survivor's view depth and its primitive's world displacement since the
-// previous frame into a motion target, and the ACCUMULATE pass adds the
-// visibility-weighted displacement into a third (half-float) target.
+// survivor's view depth into a motion target.
 // The model's render mode (header field) adds one define:
-//   CENTER_ORDER (mode 0, global sort): the depth sample is the center depth of
-//     the primitive, so the order converges to the global sort; the default
-//     pass keeps the quad's vertex depth (render.vert) and writes no fragment
-//     depth, which keeps the depth test early.
 //   HYBRID_CORE (modes 1 and 2, hybrid transparency): the alpha-corrected
 //     passes keep the core (alpha >= 0.05) and the tail apart; only the core
 //     writes depth samples, the tail is accumulated order-independently and
@@ -57,12 +51,6 @@ flat in vec4 rgba;
 flat in vec4 ET;
 #ifdef STOCHASTIC
 flat in uint primitiveId;
-#ifdef CENTER_ORDER
-flat in float cZ;
-#endif
-#endif
-#ifdef TEMPORAL
-flat in vec3 vMotion; // world displacement of the primitive since the previous frame
 #endif
 
 #if defined(DEPTH_SAMPLES)
@@ -74,16 +62,10 @@ layout(location = 1) out vec4 sumOptical; // r = sum of -ln(1 - alpha) (single-c
 #ifdef HYBRID_CORE
 // the tail: g, b of sumOptical = its optical depth and alpha sum
 layout(location = 2) out vec4 sumTail;   // rgb = sum alpha * color, a = sum alpha * depth / far of the tail
-#define MOTION_LOCATION 3
-#else
-#define MOTION_LOCATION 2
-#endif
-#ifdef TEMPORAL
-layout(location = MOTION_LOCATION) out vec4 sumMotion;  // rgb = sum alpha * vis * displacement
 #endif
 #elif defined(TEMPORAL)
 layout(location = 0) out vec4 fragColor;
-layout(location = 1) out vec4 fragMotion; // x = view depth, yzw = world displacement
+layout(location = 1) out vec4 fragMotion; // r = view depth (single-channel target)
 #else
 out vec4 fragColor;
 #endif
@@ -143,11 +125,6 @@ void main () {
 #ifdef HYBRID_CORE
     bool core = alpha >= 0.05; // the rest is the tail (the 16-fragment core limit is ignored)
 #endif
-#ifdef CENTER_ORDER
-    float orderDepth = cZ; // the global sort orders primitives by their center depth
-#else
-    float orderDepth = depth;
-#endif
 
 #ifdef SORTED
     fragColor = vec4(rgba.rgb, alpha);
@@ -160,7 +137,7 @@ void main () {
     if (!core) // the tail never occludes the core
         discard;
 #endif
-    float mapped = depthSample(orderDepth);
+    float mapped = depthSample(depth);
     float d[8];
     bool survived = false;
     float u0 = toUnit(randomSeed());
@@ -178,35 +155,27 @@ void main () {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4 samples0 = texelFetch(tDepth0, pixel, 0);
     vec4 samples1 = texelFetch(tDepth1, pixel, 0);
-    float vis = fractionBehind(samples0, samples1, orderDepth);
+    float vis = fractionBehind(samples0, samples1, depth);
     float opticalDepth = -log(1.0 - min(alpha, 0.999999));
 #ifdef HYBRID_CORE
     if (!core) { // tail: fully visible behind the core
         sumColor = vec4(0.0);
         sumOptical = vec4(0.0, opticalDepth, alpha, 0.0);
         sumTail = vec4(rgba.rgb, depth / far) * alpha;
-#ifdef TEMPORAL
-        sumMotion = vec4(0.0);
-#endif
         return;
     }
     sumTail = vec4(0.0);
 #endif
     sumColor = vec4(rgba.rgb * (alpha * vis), alpha * vis);
     sumOptical = vec4(opticalDepth, 0.0, 0.0, 0.0);
-#ifdef TEMPORAL
-    sumMotion = vec4(alpha * vis * vMotion, 0.0);
-#endif
 #else
     float u = toUnit(randomSeed());
     if (u >= alpha)
         discard;
-#ifndef CENTER_ORDER // the quad's vertex depth is the center depth already
     gl_FragDepth = mapDepth(depth);
-#endif
     fragColor = vec4(rgba.rgb, 1.0);
 #ifdef TEMPORAL
-    fragMotion = vec4(depth, vMotion);
+    fragMotion = vec4(depth, 0.0, 0.0, 0.0);
 #endif
 #endif
 }

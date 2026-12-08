@@ -1,4 +1,4 @@
-"""FEVER4D/Renderer.py"""
+"""FasterHTGS/Renderer.py"""
 
 import math
 
@@ -6,13 +6,12 @@ import torch
 
 import Framework
 from Cameras.Perspective import PerspectiveCamera
-from CudaUtils.OpticalFlowColorization import colorize_optical_flow
 from Datasets.utils import View
 from Logging import Logger
 from Methods.Base.Renderer import BaseModel
 from Methods.Base.Renderer import BaseRenderer
-from Methods.FEVER4D.Model import FEVER4DModel
-from Methods.FEVER4D.FEVER4DCudaBackend import diff_rasterize, rasterize, RasterizerSettings
+from Methods.FasterHTGS.Model import FasterHTGSModel
+from Methods.FasterHTGS.FasterHTGSCudaBackend import diff_rasterize, rasterize, RasterizerSettings
 from Visual.utils import apply_color_map
 
 
@@ -23,12 +22,9 @@ def extract_settings(
     render_base: bool,
     render_residual: bool,
     render_mode: int,
-    distortion_s_scale: float = 0.0,
-    distortion_normalize: bool = True,
-    color_variance: bool = False,
 ) -> RasterizerSettings:
     if not isinstance(view.camera, PerspectiveCamera):
-        raise Framework.RendererError('FEVER4D renderer only supports perspective cameras')
+        raise Framework.RendererError('FasterHTGS renderer only supports perspective cameras')
     if view.camera.distortion is not None:
         Logger.log_warning('found distortion parameters that will be ignored by the rasterizer')
     return RasterizerSettings(
@@ -44,51 +40,34 @@ def extract_settings(
         view.camera.near_plane,
         view.camera.far_plane,
         proper_antialiasing,
-        view.timestamp,
         render_base,
         render_residual,
         render_mode,
-        distortion_s_scale,
-        distortion_normalize,
-        color_variance,
     )
 
 
 @Framework.Configurable.configure(
     SCALE_MODIFIER=1.0,
     PROPER_ANTIALIASING=True,
-    RENDER_MODE=3,  # 0: global sort w/o overlap, 1: hybrid transparency w/o overlap, 2: hybrid transparency w/ overlap, 3: hybrid transparency w/ overlap and global sort for tail, 4: as 3 with the tail sorted per tile
+    RENDER_MODE=2,  # 0: global sort, 1: hybrid transparency, 2: hybrid transparency w/ global sort for tail, 3: as 2 with the tail sorted per tile
     RENDER_BASE_COLOR=True,  # if False, the view-independent base color is omitted from the rendered color
     RENDER_RESIDUAL_COLOR=True,  # if False, the view-dependent residual is omitted from the rendered color
     USE_FUSED_APPEARANCE=True,  # if False, colors are precomputed outside the rasterizer
     FORCE_OPTIMIZED_INFERENCE=False,
     DISABLE_ENVMAP_INFERENCE=False,
-    RENDER_EXTRAS=False,  # if True, inference also outputs the core/tail split, the depth, the speed, the optical flow, and the confidence map (if available)
+    RENDER_EXTRAS=False,  # if True, inference also outputs the core/tail split, the depth, and the confidence map (if available)
 )
-class FEVER4DRenderer(BaseRenderer):
+class FasterHTGSRenderer(BaseRenderer):
     """Wrapper around the rendering backend."""
 
     def __init__(self, model: 'BaseModel') -> None:
-        super().__init__(model, [FEVER4DModel])
+        super().__init__(model, [FasterHTGSModel])
         if not Framework.config.GLOBAL.GPU_INDICES:
-            raise Framework.RendererError('FEVER4D renderer not implemented in CPU mode')
+            raise Framework.RendererError('FasterHTGS renderer not implemented in CPU mode')
         if len(Framework.config.GLOBAL.GPU_INDICES) > 1:
-            Logger.log_warning(f'FEVER4D renderer not implemented in multi-GPU mode: using GPU {Framework.config.GLOBAL.GPU_INDICES[0]}')
-        if self.RENDER_MODE not in [0, 1, 2, 3, 4]:
+            Logger.log_warning(f'FasterHTGS renderer not implemented in multi-GPU mode: using GPU {Framework.config.GLOBAL.GPU_INDICES[0]}')
+        if self.RENDER_MODE not in [0, 1, 2, 3]:
             raise Framework.RendererError('invalid render mode')
-
-    def _geometry_inputs(self, scale_modifier: float = 1.0) -> dict[str, torch.Tensor]:
-        """Raw 4d geometry tensors for the rasterizer."""
-        log_scale_modifier = math.log(max(scale_modifier, 1e-6))
-        return {
-            'spatial_means': self.model.primitives.spatial_means,
-            'temporal_means': self.model.primitives.temporal_means,
-            'spatial_scales': self.model.primitives.raw_spatial_scales + log_scale_modifier if log_scale_modifier != 0.0 else self.model.primitives.raw_spatial_scales,
-            'temporal_scales': self.model.primitives.raw_temporal_scales + log_scale_modifier if log_scale_modifier != 0.0 else self.model.primitives.raw_temporal_scales,
-            'left_isoclinic_rotations': self.model.primitives.raw_left_isoclinic_rotations,
-            'right_isoclinic_rotations': self.model.primitives.raw_right_isoclinic_rotations,
-            'opacities': self.model.primitives.raw_opacities,
-        }
 
     def render_image(self, view: View, to_chw: bool = False, benchmark: bool = False) -> dict[str, torch.Tensor]:
         """Renders an image for a given view."""
@@ -105,24 +84,19 @@ class FEVER4DRenderer(BaseRenderer):
         update_densification_info: bool,
         bg_color: torch.Tensor,
         structural_error_map: torch.Tensor | None = None,
-        render_color_variance: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-        """Renders an image for a given view. Returns (image, alpha, distortion, confidence, color_variance, densification_info); the per-pixel
-        mip-NeRF 360 distortion map is None unless RENDER_MODE 3 or 4 with distortion_s_scale > 0, the confidence map is None without confidences,
-        and the color variance map is None unless requested."""
-        densification_info = torch.zeros_like(self.model.primitives.densification_info) if update_densification_info else torch.empty(0)
-        image, alpha, distortion, confidence, color_variance = diff_rasterize(
-            **self._geometry_inputs(),
-            **(self.model.primitives.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.primitives.precomputed_colors(view)),
-            densification_info=densification_info,
-            rasterizer_settings=extract_settings(
-                view, self.model.primitives.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE,
-                self.model.primitives.distortion_s_scale if self.RENDER_MODE in (3, 4) else 0.0, self.model.primitives.distortion_normalize,
-                render_color_variance,
-            ),
-            confidences=self.model.primitives.confidences,
-            relocation_scores=self.model.primitives.relocation_scores if structural_error_map is not None else None,
-            structural_errors=self.model.primitives.structural_errors if structural_error_map is not None else None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Renders an image and the confidence map (if available) for a given view."""
+        image, alpha, confidence = diff_rasterize(
+            means=self.model.gaussians.means,
+            scales=self.model.gaussians.raw_scales,
+            rotations=self.model.gaussians.raw_rotations,
+            opacities=self.model.gaussians.raw_opacities,
+            **(self.model.gaussians.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.gaussians.precomputed_colors(view)),
+            densification_info=self.model.gaussians.densification_info if update_densification_info else torch.empty(0),
+            rasterizer_settings=extract_settings(view, self.model.gaussians.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE),
+            confidences=self.model.gaussians.confidences,
+            relocation_scores=self.model.gaussians.relocation_scores if structural_error_map is not None else None,
+            structural_errors=self.model.gaussians.structural_errors if structural_error_map is not None else None,
             structural_error_map=structural_error_map,
         )
         if self.model.background_model is None:
@@ -131,7 +105,7 @@ class FEVER4DRenderer(BaseRenderer):
             image = image + (1.0 - alpha) * self.model.background_model(view, to_chw=True)
         if self.model.ppisp is not None:
             image = self.model.ppisp(image, view)
-        return image, alpha, distortion, confidence, color_variance, densification_info
+        return image, alpha, confidence
 
     @torch.no_grad()
     def render_image_inference(self, view: View, to_chw: bool = False) -> dict[str, torch.Tensor]:
@@ -139,18 +113,21 @@ class FEVER4DRenderer(BaseRenderer):
         apply_ppisp = self.model.ppisp is not None and self.RENDER_BASE_COLOR  # PPISP does not make sense for the residual-only visualization
         background_model = None if self.DISABLE_ENVMAP_INFERENCE else self.model.background_model
         postprocess = apply_ppisp or background_model is not None
-        image, alpha, image_core, alpha_core, image_tail, alpha_tail, depth, speed, flow, confidence = rasterize(
-            **self._geometry_inputs(self.SCALE_MODIFIER),
-            **(self.model.primitives.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else
-               self.model.primitives.precomputed_colors(view, render_base=self.RENDER_BASE_COLOR, render_residual=self.RENDER_RESIDUAL_COLOR)),
+        image, alpha, image_core, alpha_core, image_tail, alpha_tail, depth, confidence = rasterize(
+            means=self.model.gaussians.means,
+            scales=self.model.gaussians.raw_scales + math.log(max(self.SCALE_MODIFIER, 1e-6)),
+            rotations=self.model.gaussians.raw_rotations,
+            opacities=self.model.gaussians.raw_opacities,
+            **(self.model.gaussians.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else
+               self.model.gaussians.precomputed_colors(view, render_base=self.RENDER_BASE_COLOR, render_residual=self.RENDER_RESIDUAL_COLOR)),
             rasterizer_settings=extract_settings(
-                view, self.model.primitives.appearance.active_degree, self.PROPER_ANTIALIASING,
+                view, self.model.gaussians.appearance.active_degree, self.PROPER_ANTIALIASING,
                 self.RENDER_BASE_COLOR, self.RENDER_RESIDUAL_COLOR, self.RENDER_MODE,
             ),
             bg_color=view.camera.background_color if background_model is None else torch.zeros_like(view.camera.background_color),
             to_chw=to_chw or postprocess,
             clamp_output=not postprocess,
-            confidences=self.model.primitives.confidences,
+            confidences=self.model.gaussians.confidences,
             render_extras=self.RENDER_EXTRAS,
         )
         if background_model is not None:
@@ -161,9 +138,7 @@ class FEVER4DRenderer(BaseRenderer):
             image = image.clamp(0.0, 1.0)
         outputs = {'rgb': image, 'alpha': alpha}
         if self.RENDER_EXTRAS:
-            outputs |= {'rgb_core': image_core, 'alpha_core': alpha_core, 'rgb_tail': image_tail, 'alpha_tail': alpha_tail, 'depth': depth, 'speed': speed}
-            # fixed scale (the image extent per unit of normalized time) keeps the flow colors stable across frames and views
-            outputs['flow'] = colorize_optical_flow(flow, max(view.camera.width, view.camera.height), alpha, exponent=0.5)
+            outputs |= {'rgb_core': image_core, 'alpha_core': alpha_core, 'rgb_tail': image_tail, 'alpha_tail': alpha_tail, 'depth': depth}
             if confidence is not None:
                 outputs['confidence'] = confidence
         return outputs if to_chw or not postprocess else {key: value.permute(1, 2, 0) for key, value in outputs.items()}
@@ -175,9 +150,12 @@ class FEVER4DRenderer(BaseRenderer):
         background_model = None if self.DISABLE_ENVMAP_INFERENCE else self.model.background_model
         postprocess = apply_ppisp or background_model is not None
         image, alpha, *_ = rasterize(
-            **self._geometry_inputs(),
-            **(self.model.primitives.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.primitives.precomputed_colors(view)),
-            rasterizer_settings=extract_settings(view, self.model.primitives.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE),
+            means=self.model.gaussians.means,
+            scales=self.model.gaussians.raw_scales,
+            rotations=self.model.gaussians.raw_rotations,
+            opacities=self.model.gaussians.raw_opacities,
+            **(self.model.gaussians.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.gaussians.precomputed_colors(view)),
+            rasterizer_settings=extract_settings(view, self.model.gaussians.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE),
             bg_color=view.camera.background_color if background_model is None else torch.zeros_like(view.camera.background_color),
             to_chw=to_chw or postprocess,
             clamp_output=not postprocess,
@@ -195,9 +173,12 @@ class FEVER4DRenderer(BaseRenderer):
         """Renders an image for a given view where only the PPISP module will receive gradients."""
         with torch.no_grad():
             image, alpha, *_ = rasterize(
-                **self._geometry_inputs(),
-                **(self.model.primitives.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.primitives.precomputed_colors(view)),
-                rasterizer_settings=extract_settings(view, self.model.primitives.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE),
+                means=self.model.gaussians.means,
+                scales=self.model.gaussians.raw_scales,
+                rotations=self.model.gaussians.raw_rotations,
+                opacities=self.model.gaussians.raw_opacities,
+                **(self.model.gaussians.raw_appearance_parameters if self.USE_FUSED_APPEARANCE else self.model.gaussians.precomputed_colors(view)),
+                rasterizer_settings=extract_settings(view, self.model.gaussians.appearance.active_degree, self.PROPER_ANTIALIASING, True, True, self.RENDER_MODE),
                 bg_color=view.camera.background_color if self.model.background_model is None else torch.zeros_like(view.camera.background_color),
                 to_chw=True,
                 clamp_output=False,
@@ -220,8 +201,6 @@ class FEVER4DRenderer(BaseRenderer):
                 'rgb_tail': outputs['rgb_tail'],
                 'alpha_tail': outputs['alpha_tail'].expand(outputs['rgb'].shape),
                 'depth': apply_color_map(color_map='SPECTRAL', image=outputs['depth'], mask=outputs['alpha']),
-                'speed': apply_color_map(color_map='SPECTRAL', image=outputs['speed'], mask=outputs['alpha']),
-                'flow': outputs['flow'],
             }
         if 'confidence' in outputs:
             outputs_color['confidence'] = apply_color_map(color_map='SPECTRAL', image=outputs['confidence'], mask=outputs['alpha'])
